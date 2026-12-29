@@ -11,6 +11,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
@@ -48,8 +49,11 @@ class InvocationKernel:
         self._dependency_closed = False
         self._target_locks: dict[str, asyncio.Lock] = {}
         self._readiness_lock = asyncio.Lock()
+        self._readiness_cache: dict[str, tuple[bool, float]] = {}
         self._readiness_value = settings.mock_data
         self._readiness_checked_at: float | None = time.monotonic() if settings.mock_data else None
+        self._instance_generation = uuid.uuid4().hex
+        self._started_at = datetime.now(UTC).isoformat()
         self._closed = False
 
     @property
@@ -61,6 +65,50 @@ class InvocationKernel:
         if self._readiness_checked_at is None:
             return None
         return self._readiness_value
+
+    def runtime_identity(self) -> dict[str, Any]:
+        """Return the exact-artifact RuntimeIdentity bound to this running process."""
+        settings = self._settings
+        config_revision = settings.effective_settings_digest
+        provenance_refs = ["env:KONTOMIERZ_SOURCE_REVISION"] if settings.source_revision else []
+        if settings.oci_source_revision:
+            provenance_refs.append("env:KONTOMIERZ_OCI_SOURCE_REVISION")
+        if settings.artifact_digest:
+            provenance_refs.append("env:KONTOMIERZ_ARTIFACT_DIGEST")
+        if settings.image_digest:
+            provenance_refs.append("env:KONTOMIERZ_IMAGE_DIGEST")
+        return {
+            "schema_version": 1,
+            "runtime_id": f"kontomierz-mcp:{__version__}:{config_revision[7:23]}",
+            "source_revision": settings.source_revision or None,
+            "artifact_digest": settings.artifact_digest or None,
+            "artifact_version": __version__,
+            "config_revision": config_revision,
+            "instance_generation": self._instance_generation,
+            "started_at": self._started_at,
+            "owner": "operator",
+            "provenance_refs": provenance_refs,
+            "image_digest": settings.image_digest or None,
+            "image_digest_source": "operator-declared" if settings.image_digest else "not-observed",
+            "oci_source_revision": settings.oci_source_revision or None,
+            "core_version": __version__,
+            "effective_settings_digest": config_revision,
+        }
+
+    async def _probe_dependency_readiness(self) -> bool:
+        probe = getattr(self._dependency, "probe", None)
+        if not callable(probe):
+            return False
+        try:
+            value = probe()
+            if inspect.isawaitable(value):
+                value = await asyncio.wait_for(value, timeout=self._settings.readiness_timeout_seconds)
+            return bool(value)
+        except (ApplicationError, TimeoutError):
+            return False
+        except Exception:
+            _logger.exception("Dependency readiness probe failed")
+            return False
 
     async def readiness(self) -> bool:
         if not self.structurally_ready:
@@ -74,22 +122,67 @@ class InvocationKernel:
             checked_at = self._readiness_checked_at
             if checked_at is not None and now - checked_at < self._settings.readiness_cache_seconds:
                 return self._readiness_value
-            probe = getattr(self._dependency, "probe", None)
-            if not callable(probe):
-                self._readiness_value = False
-            else:
-                try:
-                    value = probe()
-                    if inspect.isawaitable(value):
-                        value = await asyncio.wait_for(value, timeout=self._settings.readiness_timeout_seconds)
-                    self._readiness_value = bool(value)
-                except (ApplicationError, TimeoutError):
-                    self._readiness_value = False
-                except Exception:
-                    _logger.exception("Dependency readiness probe failed")
-                    self._readiness_value = False
+            self._readiness_value = await self._probe_dependency_readiness()
             self._readiness_checked_at = time.monotonic()
             return self._readiness_value
+
+    async def readiness_for(self, context: InvocationContext | None) -> dict[str, Any]:
+        """Return caller-scoped readiness without exposing other principals' policy."""
+        policy = (
+            self._authorization.http_policy_for(context.principal)
+            if context is not None and context.transport == "streamable-http"
+            else None
+        )
+        if context is not None and context.transport == "streamable-http" and policy is None:
+            return {
+                "status": "not-ready",
+                "dimensions": {
+                    "process": True,
+                    "transport": True,
+                    "auth": False,
+                    "read": False,
+                    "write": False,
+                    "provider": False,
+                },
+                "granted_capabilities": [],
+                "dependency_state": "unknown",
+                "runtime_identity": self.runtime_identity(),
+                "authorization_policy": AUTHORIZATION_POLICY_VERSION,
+                "cache": "isolated",
+            }
+        granted = list(policy.allowed_capabilities) if policy is not None else ["read", "write", "destructive"]
+        cache_key = ",".join(granted)
+        now = time.monotonic()
+        cached = self._readiness_cache.get(cache_key)
+        if cached is not None and now - cached[1] < self._settings.readiness_cache_seconds:
+            dependency_ready = cached[0]
+        else:
+            async with self._readiness_lock:
+                cached = self._readiness_cache.get(cache_key)
+                if cached is not None and now - cached[1] < self._settings.readiness_cache_seconds:
+                    dependency_ready = cached[0]
+                else:
+                    dependency_ready = await self._probe_dependency_readiness() if self.structurally_ready else False
+                    self._readiness_cache[cache_key] = (dependency_ready, time.monotonic())
+        write_ready = "write" in granted and self._settings.enable_write_operations and dependency_ready
+        read_ready = "read" in granted and dependency_ready
+        status = "ready" if (read_ready or write_ready) else "not-ready"
+        return {
+            "status": status,
+            "dimensions": {
+                "process": not self._closed,
+                "transport": True,
+                "auth": True,
+                "read": read_ready,
+                "write": write_ready,
+                "provider": dependency_ready,
+            },
+            "granted_capabilities": granted,
+            "dependency_state": "ready" if dependency_ready else "unavailable",
+            "runtime_identity": self.runtime_identity(),
+            "authorization_policy": AUTHORIZATION_POLICY_VERSION,
+            "cache": "isolated",
+        }
 
     @asynccontextmanager
     async def _admission_slot(self) -> AsyncIterator[None]:
@@ -214,6 +307,10 @@ class InvocationKernel:
             protocol_versions = []
         return sdk_version, protocol_versions
 
+    def capability_allowed(self, context: InvocationContext, manifest: ToolManifest) -> bool:
+        """Return whether one authenticated principal is authorized for a capability class."""
+        return self._authorization.capability_allowed(context, manifest)
+
     def capability_document(self, context: InvocationContext | None = None, *, verbose: bool = False) -> dict[str, Any]:
         dependency_ready = self.cached_dependency_ready
         projected: dict[str, ToolManifest] = {}
@@ -230,6 +327,11 @@ class InvocationKernel:
         active_tools = {name: contract for name, contract in tools.items() if projected[name].active_state == "active"}
         sdk_version, protocol_versions = self._sdk_identity()
         dependency_state = "unknown" if dependency_ready is None else ("ready" if dependency_ready else "unavailable")
+        caller_policy = (
+            self._authorization.http_policy_for(context.principal)
+            if context is not None and context.transport == "streamable-http"
+            else None
+        )
         return {
             "schema_version": "3.0.0",
             "server_version": __version__,
@@ -244,8 +346,9 @@ class InvocationKernel:
             "authorization_policy": AUTHORIZATION_POLICY_VERSION,
             "http_state_mode": "stateless" if self._settings.streamable_http else None,
             "http_allowed_capabilities": (
-                list(self._settings.http_allowed_capabilities) if self._settings.streamable_http else None
+                list(caller_policy.allowed_capabilities) if caller_policy is not None else None
             ),
+            "runtime_identity": self.runtime_identity(),
             "stdio_allowed_destructive_capabilities": (
                 list(self._settings.stdio_allowed_destructive_capabilities)
                 if not self._settings.streamable_http

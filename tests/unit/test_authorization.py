@@ -270,7 +270,7 @@ async def test_stdio_principal_and_policy_decision_are_emitted_to_structured_aud
     assert event["principal"].startswith("local-process:")
     assert event["transport"] == "stdio"
     assert event["authorization_decision"] == "pre-io:allowed"
-    assert event["policy_version"] == "single-account-resource-v3"
+    assert event["policy_version"] == "principal-scoped-resource-v4"
     assert event["capability_id"] == "list_accounts"
     assert event["capability_class"] == "read"
     assert event["target_identity"] == "kontomierz:mock-account"
@@ -318,4 +318,4 @@ async def test_capability_class_denial_names_the_disabled_class() -> None:
     with pytest.raises(ApplicationError) as captured:
         await kernel.invoke("delete_budget", {"budget_id": 201}, context=context)
     assert captured.value.code is ErrorCode.AUTHORIZATION_FAILED
-    assert "capability class destructive is not allowed for the HTTP principal" in captured.value.message
+    assert "capability class destructive is not allowed for this HTTP principal" in captured.value.message

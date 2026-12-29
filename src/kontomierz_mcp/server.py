@@ -93,6 +93,23 @@ def _close_tool_input_schemas(result: Any) -> None:
             input_schema["additionalProperties"] = False
 
 
+def _project_tools_for_http_principal(result: Any, context: Any, kernel: InvocationKernel) -> None:
+    """Defense-in-depth tools/list projection bound to the authenticated HTTP principal."""
+    tools = result.get("tools") if isinstance(result, Mapping) else getattr(result, "tools", None)
+    if not isinstance(tools, list):
+        return
+    visible: list[Any] = []
+    for tool in tools:
+        name = tool.get("name") if isinstance(tool, Mapping) else getattr(tool, "name", None)
+        definition = TOOL_DEFINITIONS.get(name) if isinstance(name, str) else None
+        if definition is not None and kernel.capability_allowed(context, definition.manifest):
+            visible.append(tool)
+    if isinstance(result, dict):
+        result["tools"] = visible
+    else:
+        result.tools = visible
+
+
 def _sdk_result_is_error(result: Any) -> bool:
     if isinstance(result, Mapping):
         return result.get("isError") is True or result.get("is_error") is True
@@ -180,6 +197,9 @@ def build_server(
                     audit_pre_dispatch_rejection(stage)
                 if context.method == "tools/list":
                     _close_tool_input_schemas(result)
+                    invocation_context = current_invocation_context()
+                    if invocation_context is not None and invocation_context.transport == "streamable-http":
+                        _project_tools_for_http_principal(result, invocation_context, owned_kernel)
                 return result
             finally:
                 if token is not None:
@@ -274,10 +294,15 @@ def create_http_app(settings: Settings, kernel: InvocationKernel | None = None) 
         return JSONResponse({"status": "alive"})
 
     async def ready(_request: Any) -> JSONResponse:
-        is_ready = await owned_kernel.readiness()
+        readiness_for = getattr(owned_kernel, "readiness_for", None)
+        if callable(readiness_for):
+            document = await readiness_for(current_invocation_context())
+        else:
+            is_ready = await owned_kernel.readiness()
+            document = {"status": "ready" if is_ready else "not-ready"}
         return JSONResponse(
-            {"status": "ready" if is_ready else "not-ready"},
-            status_code=200 if is_ready else 503,
+            document,
+            status_code=200 if document.get("status") == "ready" else 503,
         )
 
     return Starlette(

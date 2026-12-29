@@ -42,15 +42,15 @@ _AUTHORIZATION_REASONS = frozenset(
         "capability has no governed resource binding",
         "principal transport does not match the active deployment transport",
         "HTTP principal is not bound to this deployment",
-        "capability class read is not allowed for the HTTP principal",
-        "capability class write is not allowed for the HTTP principal",
-        "capability class destructive is not allowed for the HTTP principal",
-        "destructive capability is not explicitly allowlisted for the HTTP principal",
+        "capability class read is not allowed for this HTTP principal",
+        "capability class write is not allowed for this HTTP principal",
+        "capability class destructive is not allowed for this HTTP principal",
+        "destructive capability is not explicitly allowlisted for this HTTP principal",
         "principal and exact capability are authorized",
         "stdio principal is not process-derived",
         "destructive capability is not explicitly allowlisted for the stdio principal",
         "local process principal and exact capability are authorized",
-        "destructive resource is not explicitly allowlisted for the HTTP principal",
+        "destructive resource is not explicitly allowlisted for this HTTP principal",
         "destructive resource is not explicitly allowlisted for the stdio principal",
         "principal, capability, target, and exact resource are authorized",
         "authorization binding changed before I/O",
@@ -63,7 +63,7 @@ _RESULT_CATEGORIES = frozenset({"SUCCESS", *(item.value for item in ErrorCode)})
 _REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
 _LOCAL_PRINCIPAL = re.compile(r"^local-process:(?:uid|pid):[0-9]+$")
 _ARGUMENT_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
-_POLICY_VERSION = re.compile(r"^single-account-resource-v[0-9]+$")
+_POLICY_VERSION = re.compile(r"^principal-scoped-resource-v[0-9]+$")
 _RESOURCE_IDENTITY = re.compile(
     r"^(?:server:catalog|"
     r"(?:account|wallet|transaction|category|tag|currency|budget|schedule|chart|wealth|capability):"

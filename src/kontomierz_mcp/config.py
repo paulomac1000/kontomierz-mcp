@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 import re
 from collections.abc import Mapping
@@ -24,6 +27,10 @@ _DESTRUCTIVE_RESOURCE_PREFIX = {
 _DESTRUCTIVE_CAPABILITIES = frozenset(_DESTRUCTIVE_RESOURCE_PREFIX)
 _DESTRUCTIVE_RESOURCE = re.compile(r"^(?:wallet|transaction|budget|schedule):[1-9][0-9]*$")
 _CAPABILITY_ID = re.compile(r"^[a-z][a-z0-9_]{0,127}$")
+_FULL_SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
+_FULL_SHA1 = re.compile(r"^[0-9a-f]{40}$")
+_MAX_HTTP_PRINCIPALS = 16
+_MAX_HTTP_PRINCIPALS_ENV_BYTES = 64 * 1024
 
 
 class ConfigurationError(ValueError):
@@ -178,6 +185,150 @@ def _validate_api_base_url(value: str, *, mock_data: bool) -> None:
 
 
 @dataclass(frozen=True, slots=True)
+class HttpPrincipalPolicy:
+    """Immutable server-owned policy bound to one HTTP Bearer credential."""
+
+    principal: str
+    token: str
+    allowed_capabilities: tuple[str, ...] = ("read",)
+    allowed_destructive_capabilities: tuple[str, ...] = ()
+    allowed_destructive_resources: tuple[str, ...] = ()
+
+    def public_document(self) -> dict[str, object]:
+        """Return non-secret policy fields safe for server-side diagnostics."""
+        return {
+            "principal": self.principal,
+            "allowed_capabilities": list(self.allowed_capabilities),
+            "allowed_destructive_capabilities": list(self.allowed_destructive_capabilities),
+            "allowed_destructive_resources": list(self.allowed_destructive_resources),
+            "token_sha256": hashlib.sha256(self.token.encode("ascii")).hexdigest(),
+        }
+
+
+def _http_principal_policies(env: Mapping[str, str]) -> tuple[HttpPrincipalPolicy, ...]:
+    raw = env.get("MCP_HTTP_PRINCIPALS")
+    if raw is None:
+        return ()
+    if len(raw.encode("utf-8")) > _MAX_HTTP_PRINCIPALS_ENV_BYTES:
+        raise ConfigurationError("MCP_HTTP_PRINCIPALS exceeds its size bound")
+    try:
+        document = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigurationError("MCP_HTTP_PRINCIPALS must be valid JSON") from exc
+    if not isinstance(document, dict) or not document:
+        raise ConfigurationError("MCP_HTTP_PRINCIPALS must be a non-empty JSON object")
+    if len(document) > _MAX_HTTP_PRINCIPALS:
+        raise ConfigurationError(f"MCP_HTTP_PRINCIPALS supports at most {_MAX_HTTP_PRINCIPALS} principals")
+
+    legacy_keys = (
+        "MCP_HTTP_AUTH_TOKEN",
+        "MCP_HTTP_PRINCIPAL",
+        "MCP_HTTP_ALLOWED_CAPABILITIES",
+        "MCP_HTTP_ALLOWED_DESTRUCTIVE_CAPABILITIES",
+        "MCP_HTTP_ALLOWED_DESTRUCTIVE_RESOURCES",
+    )
+    present_legacy = [key for key in legacy_keys if key in env]
+    if present_legacy:
+        raise ConfigurationError(
+            "MCP_HTTP_PRINCIPALS cannot be combined with single-principal HTTP variables: " + ", ".join(present_legacy)
+        )
+
+    policies: list[HttpPrincipalPolicy] = []
+    seen_tokens: set[str] = set()
+    for principal, entry in document.items():
+        if not isinstance(principal, str) or not principal:
+            raise ConfigurationError("MCP_HTTP_PRINCIPALS keys must be non-empty principal names")
+        _bounded_ascii_principal_name(principal, "MCP_HTTP_PRINCIPALS principal")
+        if not isinstance(entry, dict):
+            raise ConfigurationError(f"MCP_HTTP_PRINCIPALS[{principal!r}] must be an object")
+        token = entry.get("token")
+        if not isinstance(token, str):
+            raise ConfigurationError(f"MCP_HTTP_PRINCIPALS[{principal!r}].token is required")
+        _bounded_ascii_secret(token, f"MCP_HTTP_PRINCIPALS[{principal!r}].token")
+        if token in seen_tokens:
+            raise ConfigurationError("MCP_HTTP_PRINCIPALS tokens must be unique")
+        seen_tokens.add(token)
+
+        raw_capabilities = entry.get("allowed_capabilities", ["read"])
+        if not isinstance(raw_capabilities, list) or not all(isinstance(item, str) for item in raw_capabilities):
+            raise ConfigurationError(f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_capabilities must be a string list")
+        capabilities = tuple(dict.fromkeys(part.strip().lower() for part in raw_capabilities if part.strip()))
+        invalid = sorted(set(capabilities) - _HTTP_CAPABILITY_CLASSES)
+        if not capabilities or invalid:
+            raise ConfigurationError(
+                f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_capabilities must contain only read, write, destructive"
+            )
+
+        raw_destructive_capabilities = entry.get("allowed_destructive_capabilities", [])
+        raw_destructive_resources = entry.get("allowed_destructive_resources", [])
+        if not isinstance(raw_destructive_capabilities, list) or not all(
+            isinstance(item, str) for item in raw_destructive_capabilities
+        ):
+            raise ConfigurationError(
+                f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_destructive_capabilities must be a string list"
+            )
+        if not isinstance(raw_destructive_resources, list) or not all(
+            isinstance(item, str) for item in raw_destructive_resources
+        ):
+            raise ConfigurationError(
+                f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_destructive_resources must be a string list"
+            )
+        destructive_capabilities = tuple(
+            dict.fromkeys(part.strip() for part in raw_destructive_capabilities if part.strip())
+        )
+        destructive_resources = tuple(dict.fromkeys(part.strip() for part in raw_destructive_resources if part.strip()))
+        _validate_destructive_policy(
+            destructive_capabilities,
+            destructive_resources,
+            capability_name=f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_destructive_capabilities",
+            resource_name=f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_destructive_resources",
+        )
+        if "destructive" in capabilities and not destructive_capabilities:
+            raise ConfigurationError(
+                f"MCP_HTTP_PRINCIPALS[{principal!r}] destructive access requires explicit "
+                "capability and resource allowlists"
+            )
+        policies.append(
+            HttpPrincipalPolicy(
+                principal=principal,
+                token=token,
+                allowed_capabilities=capabilities,
+                allowed_destructive_capabilities=destructive_capabilities,
+                allowed_destructive_resources=destructive_resources,
+            )
+        )
+    return tuple(policies)
+
+
+def _bounded_ascii_principal_name(value: str, name: str) -> str:
+    try:
+        encoded = value.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ConfigurationError(f"{name} must contain ASCII characters only") from exc
+    if not encoded or len(encoded) > 128 or any(byte <= 0x20 or byte > 0x7E for byte in encoded):
+        raise ConfigurationError(f"{name} must be 1-128 visible ASCII bytes")
+    return value
+
+
+def _optional_sha256(env: Mapping[str, str], name: str) -> str:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return ""
+    if _FULL_SHA256.fullmatch(raw) is None:
+        raise ConfigurationError(f"{name} must be a lowercase sha256:<64-hex> digest")
+    return raw
+
+
+def _optional_source_revision(env: Mapping[str, str], name: str) -> str:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return ""
+    if _FULL_SHA1.fullmatch(raw) is None:
+        raise ConfigurationError(f"{name} must be a 40-character lowercase hex commit SHA")
+    return raw
+
+
+@dataclass(frozen=True, slots=True)
 class Settings:
     """One validated settings snapshot owned by the composition root."""
 
@@ -202,7 +353,12 @@ class Settings:
     http_allowed_capabilities: tuple[str, ...] = ("read",)
     http_allowed_destructive_capabilities: tuple[str, ...] = ()
     http_allowed_destructive_resources: tuple[str, ...] = ()
+    http_principals: tuple[HttpPrincipalPolicy, ...] = ()
     http_max_request_body_bytes: int = 1024 * 1024
+    source_revision: str = ""
+    oci_source_revision: str = ""
+    artifact_digest: str = ""
+    image_digest: str = ""
 
     @classmethod
     def from_env(
@@ -247,7 +403,12 @@ class Settings:
                 env, "MCP_HTTP_ALLOWED_DESTRUCTIVE_CAPABILITIES"
             ),
             http_allowed_destructive_resources=_destructive_resources(env, "MCP_HTTP_ALLOWED_DESTRUCTIVE_RESOURCES"),
+            http_principals=_http_principal_policies(env),
             http_max_request_body_bytes=_positive_int(env, "MCP_HTTP_MAX_REQUEST_BODY_BYTES", 1024 * 1024),
+            source_revision=_optional_source_revision(env, "KONTOMIERZ_SOURCE_REVISION"),
+            oci_source_revision=_optional_source_revision(env, "KONTOMIERZ_OCI_SOURCE_REVISION"),
+            artifact_digest=_optional_sha256(env, "KONTOMIERZ_ARTIFACT_DIGEST"),
+            image_digest=_optional_sha256(env, "KONTOMIERZ_IMAGE_DIGEST"),
         )
         settings.validate()
         return settings
@@ -271,25 +432,31 @@ class Settings:
             resource_name="MCP_STDIO_ALLOWED_DESTRUCTIVE_RESOURCES",
         )
         if self.streamable_http:
+            if self.http_principals:
+                if len({policy.principal for policy in self.http_principals}) != len(self.http_principals):
+                    raise ConfigurationError("MCP_HTTP_PRINCIPALS principal names must be unique")
+            elif not self.http_auth_token or not self.http_principal:
+                raise ConfigurationError("MCP_HTTP_AUTH_TOKEN and MCP_HTTP_PRINCIPAL are required for Streamable HTTP")
             if self.host not in _LOOPBACK_HOSTS:
                 raise ConfigurationError("Remote HTTP is disabled; Streamable HTTP must use a loopback MCP_HOST")
-            _bounded_ascii_secret(self.http_auth_token, "MCP_HTTP_AUTH_TOKEN")
-            _bounded_ascii_principal(self.http_principal)
-            invalid_capabilities = sorted(set(self.http_allowed_capabilities) - _HTTP_CAPABILITY_CLASSES)
-            if not self.http_allowed_capabilities or invalid_capabilities:
-                raise ConfigurationError("MCP_HTTP_ALLOWED_CAPABILITIES must contain only read, write, destructive")
-            _validate_destructive_policy(
-                self.http_allowed_destructive_capabilities,
-                self.http_allowed_destructive_resources,
-                capability_name="MCP_HTTP_ALLOWED_DESTRUCTIVE_CAPABILITIES",
-                resource_name="MCP_HTTP_ALLOWED_DESTRUCTIVE_RESOURCES",
-            )
-            if "destructive" in self.http_allowed_capabilities and (
-                not self.http_allowed_destructive_capabilities or not self.http_allowed_destructive_resources
-            ):
-                raise ConfigurationError(
-                    "HTTP destructive access requires explicit capability and exact resource allowlists"
+            if not self.http_principals:
+                _bounded_ascii_secret(self.http_auth_token, "MCP_HTTP_AUTH_TOKEN")
+                _bounded_ascii_principal(self.http_principal)
+                invalid_capabilities = sorted(set(self.http_allowed_capabilities) - _HTTP_CAPABILITY_CLASSES)
+                if not self.http_allowed_capabilities or invalid_capabilities:
+                    raise ConfigurationError("MCP_HTTP_ALLOWED_CAPABILITIES must contain only read, write, destructive")
+                _validate_destructive_policy(
+                    self.http_allowed_destructive_capabilities,
+                    self.http_allowed_destructive_resources,
+                    capability_name="MCP_HTTP_ALLOWED_DESTRUCTIVE_CAPABILITIES",
+                    resource_name="MCP_HTTP_ALLOWED_DESTRUCTIVE_RESOURCES",
                 )
+                if "destructive" in self.http_allowed_capabilities and (
+                    not self.http_allowed_destructive_capabilities or not self.http_allowed_destructive_resources
+                ):
+                    raise ConfigurationError(
+                        "HTTP destructive access requires explicit capability and exact resource allowlists"
+                    )
             if self.http_max_request_body_bytes > _MAX_HTTP_REQUEST_BODY_BYTES:
                 raise ConfigurationError(
                     f"MCP_HTTP_MAX_REQUEST_BODY_BYTES must not exceed {_MAX_HTTP_REQUEST_BODY_BYTES}"
@@ -302,3 +469,62 @@ class Settings:
             raise ConfigurationError("The real Kontomierz write contract requires KONTOMIERZ_BODY_MODE=form")
         if self.log_level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
             raise ConfigurationError("LOG_LEVEL is invalid")
+
+    def http_policy_for(self, principal: str) -> HttpPrincipalPolicy | None:
+        """Resolve the immutable policy bound to one authenticated HTTP principal."""
+        if self.http_principals:
+            for policy in self.http_principals:
+                if hmac.compare_digest(policy.principal, principal):
+                    return policy
+            return None
+        if not self.streamable_http or not hmac.compare_digest(principal, self.http_principal):
+            return None
+        return HttpPrincipalPolicy(
+            principal=self.http_principal,
+            token=self.http_auth_token,
+            allowed_capabilities=self.http_allowed_capabilities,
+            allowed_destructive_capabilities=self.http_allowed_destructive_capabilities,
+            allowed_destructive_resources=self.http_allowed_destructive_resources,
+        )
+
+    @property
+    def effective_settings_digest(self) -> str:
+        """Digest of effective non-secret settings and principal policies; never permits credential recovery."""
+        document = {
+            "api_base_url": self.api_base_url,
+            "api_timeout_seconds": self.api_timeout_seconds,
+            "body_mode": self.body_mode,
+            "transport": self.transport,
+            "host": self.host,
+            "port": self.port,
+            "enable_write_operations": self.enable_write_operations,
+            "mock_data": self.mock_data,
+            "max_concurrency": self.max_concurrency,
+            "max_pending_invocations": self.max_pending_invocations,
+            "readiness_timeout_seconds": self.readiness_timeout_seconds,
+            "readiness_cache_seconds": self.readiness_cache_seconds,
+            "stdio_allowed_destructive_capabilities": list(self.stdio_allowed_destructive_capabilities),
+            "stdio_allowed_destructive_resources": list(self.stdio_allowed_destructive_resources),
+            "http_principals": [policy.public_document() for policy in self.http_principals]
+            if self.http_principals
+            else (
+                [
+                    HttpPrincipalPolicy(
+                        principal=self.http_principal,
+                        token=self.http_auth_token,
+                        allowed_capabilities=self.http_allowed_capabilities,
+                        allowed_destructive_capabilities=self.http_allowed_destructive_capabilities,
+                        allowed_destructive_resources=self.http_allowed_destructive_resources,
+                    ).public_document()
+                ]
+                if self.streamable_http
+                else []
+            ),
+            "http_max_request_body_bytes": self.http_max_request_body_bytes,
+            "source_revision": self.source_revision,
+            "oci_source_revision": self.oci_source_revision,
+            "artifact_digest": self.artifact_digest,
+            "image_digest": self.image_digest,
+        }
+        encoded = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
