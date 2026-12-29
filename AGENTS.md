@@ -44,7 +44,7 @@ Stdio may use a process-derived local principal. Streamable HTTP must authentica
 
 HTTP defaults to read-only authorization. Granting `write` through `MCP_HTTP_ALLOWED_CAPABILITIES` is a trusted deployment-policy change and does not replace the independent `ENABLE_WRITE_OPERATIONS` gate. Granting `destructive` additionally requires narrow server-owned `MCP_HTTP_ALLOWED_DESTRUCTIVE_CAPABILITIES` and exact `MCP_HTTP_ALLOWED_DESTRUCTIVE_RESOURCES`; wildcard destructive resources are forbidden. Mutations require all applicable controls.
 
-The current server has no independent approval authority, so manifests must not claim confirmation. If a future manifest requires confirmation, invocation must remain fail-closed until a trusted approval record bound to principal, capability, target, resource, and argument digest is verified server-side.
+This server has no independent approval authority, so manifests must not claim confirmation. If a future manifest requires confirmation, invocation must remain fail-closed until a trusted approval record bound to principal, capability, target, resource, and argument digest is verified server-side.
 
 Never automatically retry mutations. A timeout, transport loss, malformed response after a successful HTTP mutation, or other ambiguous post-start failure must stay `AMBIGUOUS_OUTCOME` until exact target state is reconciled. Preserve per-target serialization for capabilities that are not concurrency-safe.
 

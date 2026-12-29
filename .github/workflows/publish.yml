@@ -30,7 +30,7 @@ jobs:
       - name: Checkout trusted default branch for ancestry proof
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Require release SHA to be the trusted default-branch tip
@@ -38,6 +38,7 @@ jobs:
           set -euo pipefail
           git cat-file -e "$HEAD_SHA^{commit}"
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git rev-parse origin/main)" = "$HEAD_SHA"
       - name: Require protected release environment policy
         env:
           GH_TOKEN: ${{ github.token }}
@@ -181,7 +182,12 @@ jobs:
           docker tag "$SOURCE" "$TAG"
           docker push "$TAG"
           DIGEST="$(docker buildx imagetools inspect "$TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          case "$DIGEST" in sha256:[0-9a-f][0-9a-f]*) ;; *) exit 1 ;; esac
+          python - "$DIGEST" <<'PY'
+          import re
+          import sys
+          if re.fullmatch(r"sha256:[0-9a-f]{64}", sys.argv[1]) is None:
+              raise SystemExit("invalid quarantined image digest")
+          PY
           test "${#DIGEST}" -eq 71
           docker image rm "$TAG" "$SOURCE" >/dev/null 2>&1 || true
           docker pull "$REFERENCE@$DIGEST"
@@ -220,7 +226,12 @@ jobs:
           test -n "$QUARANTINE_REF"
           test -n "$QUARANTINE_DIGEST"
           test "$QUARANTINE_REF" != "$IMAGE"
-          case "$QUARANTINE_DIGEST" in sha256:[0-9a-f][0-9a-f]*) ;; *) exit 1 ;; esac
+          python - "$QUARANTINE_DIGEST" <<'PY'
+          import re
+          import sys
+          if re.fullmatch(r"sha256:[0-9a-f]{64}", sys.argv[1]) is None:
+              raise SystemExit("invalid quarantined image digest")
+          PY
           test "${#QUARANTINE_DIGEST}" -eq 71
           echo "reference=$QUARANTINE_REF" >> "$GITHUB_OUTPUT"
           echo "digest=$QUARANTINE_DIGEST" >> "$GITHUB_OUTPUT"
