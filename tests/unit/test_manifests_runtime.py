@@ -48,7 +48,7 @@ def test_governed_catalog_has_one_complete_definition_per_tool() -> None:
 
 def test_manifest_claims_are_conservative_and_internally_consistent() -> None:
     for manifest in TOOL_MANIFESTS.values():
-        assert manifest.version.startswith("2.0.0")
+        assert manifest.version.startswith("2.1.")
         assert manifest.timeout_ms > 0
         assert 1 <= manifest.max_response_bytes <= 16 * 1024 * 1024
         assert manifest.target_binding.fallback == "forbidden"

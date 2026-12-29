@@ -36,7 +36,9 @@ A fresh provider check after the 2.0.0 merge still reports `main` as unprotected
 - Started mutation timeouts, transport loss, malformed/oversized successful mutation responses, and other completion-uncertain failures preserve non-retryable reconciliation semantics.
 - Confirmed empty-body create success does not guess identity from non-unique fields; observed budget/schedule cases return a reconciliation-required success marker.
 - Public dates are ISO `YYYY-MM-DD` and budget months are `YYYY-MM`; localized upstream date conversion remains inside the adapter.
-- Production metadata pins the tested MCP SDK lane to `mcp==2.0.0`.
+- Production metadata pins the tested MCP SDK lane to `mcp==2.2.0` (2026-12-29 dependency consolidation; the 2.0.0 pin was revoked by published pip-audit advisories).
+- Principal-scoped HTTP authorization, per-principal discovery projection, caller-scoped readiness, and the RuntimeIdentity contract are implemented and regression-tested (2.1.0).
+- Ambiguous-write reconciliation is documented as a supported procedure: confirmed rejection, confirmed create without a stable returned identity (`reconciliation_required`), `AMBIGUOUS_OUTCOME` for completion-uncertain failures, bounded authorized readback for independent reconciliation, and outcomes that legitimately remain UNKNOWN are distinct states; historical R9 probe evidence limits are preserved rather than relabeled.
 - Exact Linux x64 wheel locks cover runtime/development Python 3.11–3.13 plus build tooling.
 - Exact-artifact CI installs and tests the built wheel outside the source tree, exercises official MCP clients over stdio and authenticated Streamable HTTP, and builds the non-root revision-bound image from verified inputs.
 - The MCP public-contract snapshot is captured from the same exact installed wheel that is tested, smoke-tested, bundled, and released.
@@ -69,3 +71,29 @@ To advance from `provider-preflight-blocked` to a formal `adopted` decision, all
 6. the final decision is produced by the external acceptance path rather than inferred from merge status or repository-owned CI.
 
 Until then, describe the implementation as technically aligned with the pinned standards and repository-owned gates, but do not claim formal L2+ adoption.
+
+## Authority divergence assessment (2026-12-29)
+
+The pinned authority is `ai-skills` `b83a3f7357efe223e4087860103e49704055025d`
+(`mcp-server-architect` 1.3.0 contract). The observed authority `main` at
+`4e13b0fa95a3511a14a991374769bca6e1b2a03a` (`mcp-server-architect` 3.38.0) has materially
+diverged. This candidate ran the 4e13b0fa inspector, planner, AGENTS/actions/consumer-trust
+auditors, and contract validators against itself:
+
+- the inspector and planner pass with `unknowns: []` and an exact `mcp==2.2.0` SDK claim;
+- the AGENTS/actions audits pass after making workflow shell steps statically attributable
+  (no `case`/`for`/dynamic-checkout constructs) and naming the authority step `authority`;
+- the enriched `upstream-contract.yaml` (per-mutation `mutation_outcome` completion/identity/
+  representation/reconciliation fields) and `live-backend-test-policy.yaml`
+  (`target_identity` proof, pre-clean ordering, cleanup strategies) satisfy the new schemas.
+
+The upgrade is **not adoptable for this revision**: the 4e13b0fa canonical exact-candidate
+probe (`tools/mcp_exact_candidate_probe.py`) emits a bare-hex `schema_snapshot_digest`, while
+its own validator (`exact_candidate_acceptance.py`) requires the `sha256:` prefix, so no
+artifact — including an unmodified baseline — can complete the canonical capture chain at
+that revision. The defect is undetected upstream because the acceptance test only exercises
+the validator with a prefixed fixture. Replacing the executable trust lock with a revision
+whose canonical probe rejects every candidate would break the exact-artifact gate for this
+and all future revisions, so the pinned authority is retained and this divergence is
+recorded here as the blocking upstream evidence. Re-evaluation requires an upstream release
+whose probe and validator agree.

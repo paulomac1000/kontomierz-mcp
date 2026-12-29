@@ -207,7 +207,7 @@ class HttpPrincipalPolicy:
 
 def _http_principal_policies(env: Mapping[str, str]) -> tuple[HttpPrincipalPolicy, ...]:
     raw = env.get("MCP_HTTP_PRINCIPALS")
-    if raw is None:
+    if raw is None or not raw.strip():
         return ()
     if len(raw.encode("utf-8")) > _MAX_HTTP_PRINCIPALS_ENV_BYTES:
         raise ConfigurationError("MCP_HTTP_PRINCIPALS exceeds its size bound")
