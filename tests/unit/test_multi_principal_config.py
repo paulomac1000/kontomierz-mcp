@@ -169,3 +169,45 @@ def test_provenance_metadata_is_accepted_when_well_formed() -> None:
     assert settings.source_revision == "0123456789abcdef0123456789abcdef01234567"
     assert settings.artifact_digest == "sha256:" + "3" * 64
     assert settings.image_digest == "sha256:" + "4" * 64
+
+
+def test_validate_rejects_duplicate_tokens_in_constructed_settings() -> None:
+    settings = Settings(
+        api_key="",
+        mock_data=True,
+        transport="streamable-http",
+        http_principals=(
+            HttpPrincipalPolicy(principal="diagnostic", token="same-token-0000000000000000000000"),
+            HttpPrincipalPolicy(
+                principal="operator",
+                token="same-token-0000000000000000000000",
+                allowed_capabilities=("read", "write"),
+            ),
+        ),
+    )
+    with pytest.raises(ConfigurationError, match="unique"):
+        settings.validate()
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        HttpPrincipalPolicy(principal="p", token="short"),
+        HttpPrincipalPolicy(principal="p", token="a" * 32, allowed_capabilities=()),
+        HttpPrincipalPolicy(principal="p", token="a" * 32, allowed_capabilities=("banana",)),
+        HttpPrincipalPolicy(
+            principal="p",
+            token="a" * 32,
+            allowed_capabilities=("read", "destructive"),
+        ),
+    ],
+)
+def test_validate_rejects_malformed_constructed_policies(policy: HttpPrincipalPolicy) -> None:
+    settings = Settings(
+        api_key="",
+        mock_data=True,
+        transport="streamable-http",
+        http_principals=(policy,),
+    )
+    with pytest.raises(ConfigurationError):
+        settings.validate()

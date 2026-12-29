@@ -49,7 +49,6 @@ class InvocationKernel:
         self._dependency_closed = False
         self._target_locks: dict[str, asyncio.Lock] = {}
         self._readiness_lock = asyncio.Lock()
-        self._readiness_cache: dict[str, tuple[bool, float]] = {}
         self._readiness_value = settings.mock_data
         self._readiness_checked_at: float | None = time.monotonic() if settings.mock_data else None
         self._instance_generation = uuid.uuid4().hex
@@ -127,17 +126,25 @@ class InvocationKernel:
             return self._readiness_value
 
     async def readiness_for(self, context: InvocationContext | None) -> dict[str, Any]:
-        """Return caller-scoped readiness without exposing other principals' policy."""
+        """Return caller-scoped readiness without exposing other principals' policy.
+
+        The dependency probe result is one process-global truth; caller scoping
+        applies to the granted-capability projection only, so invocation gating,
+        capability reporting, and health stay consistent.
+        """
         policy = (
             self._authorization.http_policy_for(context.principal)
             if context is not None and context.transport == "streamable-http"
             else None
         )
-        if context is not None and context.transport == "streamable-http" and policy is None:
+        structurally_ready = self.structurally_ready
+        if not structurally_ready:
+            dependency_ready = False
+        elif policy is None and context is not None and context.transport == "streamable-http":
             return {
                 "status": "not-ready",
                 "dimensions": {
-                    "process": True,
+                    "process": not self._closed,
                     "transport": True,
                     "auth": False,
                     "read": False,
@@ -148,25 +155,17 @@ class InvocationKernel:
                 "dependency_state": "unknown",
                 "runtime_identity": self.runtime_identity(),
                 "authorization_policy": AUTHORIZATION_POLICY_VERSION,
-                "cache": "isolated",
             }
-        granted = list(policy.allowed_capabilities) if policy is not None else ["read", "write", "destructive"]
-        cache_key = ",".join(granted)
-        now = time.monotonic()
-        cached = self._readiness_cache.get(cache_key)
-        if cached is not None and now - cached[1] < self._settings.readiness_cache_seconds:
-            dependency_ready = cached[0]
         else:
-            async with self._readiness_lock:
-                cached = self._readiness_cache.get(cache_key)
-                if cached is not None and now - cached[1] < self._settings.readiness_cache_seconds:
-                    dependency_ready = cached[0]
-                else:
-                    dependency_ready = await self._probe_dependency_readiness() if self.structurally_ready else False
-                    self._readiness_cache[cache_key] = (dependency_ready, time.monotonic())
-        write_ready = "write" in granted and self._settings.enable_write_operations and dependency_ready
+            dependency_ready = await self.readiness()
+        granted = list(policy.allowed_capabilities) if policy is not None else ["read", "write", "destructive"]
         read_ready = "read" in granted and dependency_ready
-        status = "ready" if (read_ready or write_ready) else "not-ready"
+        mutation_ready = (
+            bool({"write", "destructive"} & set(granted))
+            and self._settings.enable_write_operations
+            and dependency_ready
+        )
+        status = "ready" if (read_ready or mutation_ready) else "not-ready"
         return {
             "status": status,
             "dimensions": {
@@ -174,14 +173,13 @@ class InvocationKernel:
                 "transport": True,
                 "auth": True,
                 "read": read_ready,
-                "write": write_ready,
+                "write": mutation_ready,
                 "provider": dependency_ready,
             },
             "granted_capabilities": granted,
             "dependency_state": "ready" if dependency_ready else "unavailable",
             "runtime_identity": self.runtime_identity(),
             "authorization_policy": AUTHORIZATION_POLICY_VERSION,
-            "cache": "isolated",
         }
 
     @asynccontextmanager

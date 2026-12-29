@@ -293,6 +293,7 @@ All configuration is via environment variables; `.env.example` is the complete t
 | `MCP_HTTP_ALLOWED_DESTRUCTIVE_CAPABILITIES` | Exact destructive capability IDs allowed over HTTP |
 | `MCP_HTTP_ALLOWED_DESTRUCTIVE_RESOURCES` | Exact destructive resource IDs allowed over HTTP |
 | `MCP_HTTP_PRINCIPALS` | Shared mode: JSON map of principal → {token, allowed_capabilities, destructive allowlists} |
+| `MCP_HTTP_HEALTHCHECK_PRINCIPAL` | Shared mode: principal whose token the container healthcheck presents (required with 2+ principals) |
 
 ### Runtime identity (operator-declared provenance)
 

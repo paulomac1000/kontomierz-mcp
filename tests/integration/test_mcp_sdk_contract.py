@@ -127,7 +127,13 @@ async def _running_shared_server() -> AsyncIterator[int]:
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
     task = asyncio.create_task(server.serve())
     try:
+        deadline = asyncio.get_running_loop().time() + 30
         while not server.started:
+            if task.done():
+                task.result()
+                raise RuntimeError("HTTP server task finished before startup completed")
+            if asyncio.get_running_loop().time() > deadline:
+                raise TimeoutError("HTTP server did not start within the startup deadline")
             await asyncio.sleep(0.02)
         yield port
     finally:

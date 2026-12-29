@@ -10,6 +10,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 _DEFAULT_API_BASE_URL = "https://secure.kontomierz.pl/k4"
@@ -205,6 +206,66 @@ class HttpPrincipalPolicy:
         }
 
 
+def _validated_principal_policy(principal: str, entry: Mapping[str, Any]) -> HttpPrincipalPolicy:
+    """Validate one principal policy; used by both env parsing and programmatic construction."""
+    if not isinstance(principal, str) or not principal:
+        raise ConfigurationError("MCP_HTTP_PRINCIPALS keys must be non-empty principal names")
+    _bounded_ascii_principal_name(principal, "MCP_HTTP_PRINCIPALS principal")
+    if not isinstance(entry, Mapping):
+        raise ConfigurationError(f"MCP_HTTP_PRINCIPALS[{principal!r}] must be an object")
+    token = entry.get("token")
+    if not isinstance(token, str):
+        raise ConfigurationError(f"MCP_HTTP_PRINCIPALS[{principal!r}].token is required")
+    _bounded_ascii_secret(token, f"MCP_HTTP_PRINCIPALS[{principal!r}].token")
+
+    raw_capabilities = entry.get("allowed_capabilities", ["read"])
+    if not isinstance(raw_capabilities, list) or not all(isinstance(item, str) for item in raw_capabilities):
+        raise ConfigurationError(f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_capabilities must be a string list")
+    capabilities = tuple(dict.fromkeys(part.strip().lower() for part in raw_capabilities if part.strip()))
+    invalid = sorted(set(capabilities) - _HTTP_CAPABILITY_CLASSES)
+    if not capabilities or invalid:
+        raise ConfigurationError(
+            f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_capabilities must contain only read, write, destructive"
+        )
+
+    raw_destructive_capabilities = entry.get("allowed_destructive_capabilities", [])
+    raw_destructive_resources = entry.get("allowed_destructive_resources", [])
+    if not isinstance(raw_destructive_capabilities, list) or not all(
+        isinstance(item, str) for item in raw_destructive_capabilities
+    ):
+        raise ConfigurationError(
+            f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_destructive_capabilities must be a string list"
+        )
+    if not isinstance(raw_destructive_resources, list) or not all(
+        isinstance(item, str) for item in raw_destructive_resources
+    ):
+        raise ConfigurationError(
+            f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_destructive_resources must be a string list"
+        )
+    destructive_capabilities = tuple(
+        dict.fromkeys(part.strip() for part in raw_destructive_capabilities if part.strip())
+    )
+    destructive_resources = tuple(dict.fromkeys(part.strip() for part in raw_destructive_resources if part.strip()))
+    _validate_destructive_policy(
+        destructive_capabilities,
+        destructive_resources,
+        capability_name=f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_destructive_capabilities",
+        resource_name=f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_destructive_resources",
+    )
+    if "destructive" in capabilities and not destructive_capabilities:
+        raise ConfigurationError(
+            f"MCP_HTTP_PRINCIPALS[{principal!r}] destructive access requires explicit "
+            "capability and resource allowlists"
+        )
+    return HttpPrincipalPolicy(
+        principal=principal,
+        token=token,
+        allowed_capabilities=capabilities,
+        allowed_destructive_capabilities=destructive_capabilities,
+        allowed_destructive_resources=destructive_resources,
+    )
+
+
 def _http_principal_policies(env: Mapping[str, str]) -> tuple[HttpPrincipalPolicy, ...]:
     raw = env.get("MCP_HTTP_PRINCIPALS")
     if raw is None or not raw.strip():
@@ -233,71 +294,7 @@ def _http_principal_policies(env: Mapping[str, str]) -> tuple[HttpPrincipalPolic
             "MCP_HTTP_PRINCIPALS cannot be combined with single-principal HTTP variables: " + ", ".join(present_legacy)
         )
 
-    policies: list[HttpPrincipalPolicy] = []
-    seen_tokens: set[str] = set()
-    for principal, entry in document.items():
-        if not isinstance(principal, str) or not principal:
-            raise ConfigurationError("MCP_HTTP_PRINCIPALS keys must be non-empty principal names")
-        _bounded_ascii_principal_name(principal, "MCP_HTTP_PRINCIPALS principal")
-        if not isinstance(entry, dict):
-            raise ConfigurationError(f"MCP_HTTP_PRINCIPALS[{principal!r}] must be an object")
-        token = entry.get("token")
-        if not isinstance(token, str):
-            raise ConfigurationError(f"MCP_HTTP_PRINCIPALS[{principal!r}].token is required")
-        _bounded_ascii_secret(token, f"MCP_HTTP_PRINCIPALS[{principal!r}].token")
-        if token in seen_tokens:
-            raise ConfigurationError("MCP_HTTP_PRINCIPALS tokens must be unique")
-        seen_tokens.add(token)
-
-        raw_capabilities = entry.get("allowed_capabilities", ["read"])
-        if not isinstance(raw_capabilities, list) or not all(isinstance(item, str) for item in raw_capabilities):
-            raise ConfigurationError(f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_capabilities must be a string list")
-        capabilities = tuple(dict.fromkeys(part.strip().lower() for part in raw_capabilities if part.strip()))
-        invalid = sorted(set(capabilities) - _HTTP_CAPABILITY_CLASSES)
-        if not capabilities or invalid:
-            raise ConfigurationError(
-                f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_capabilities must contain only read, write, destructive"
-            )
-
-        raw_destructive_capabilities = entry.get("allowed_destructive_capabilities", [])
-        raw_destructive_resources = entry.get("allowed_destructive_resources", [])
-        if not isinstance(raw_destructive_capabilities, list) or not all(
-            isinstance(item, str) for item in raw_destructive_capabilities
-        ):
-            raise ConfigurationError(
-                f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_destructive_capabilities must be a string list"
-            )
-        if not isinstance(raw_destructive_resources, list) or not all(
-            isinstance(item, str) for item in raw_destructive_resources
-        ):
-            raise ConfigurationError(
-                f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_destructive_resources must be a string list"
-            )
-        destructive_capabilities = tuple(
-            dict.fromkeys(part.strip() for part in raw_destructive_capabilities if part.strip())
-        )
-        destructive_resources = tuple(dict.fromkeys(part.strip() for part in raw_destructive_resources if part.strip()))
-        _validate_destructive_policy(
-            destructive_capabilities,
-            destructive_resources,
-            capability_name=f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_destructive_capabilities",
-            resource_name=f"MCP_HTTP_PRINCIPALS[{principal!r}].allowed_destructive_resources",
-        )
-        if "destructive" in capabilities and not destructive_capabilities:
-            raise ConfigurationError(
-                f"MCP_HTTP_PRINCIPALS[{principal!r}] destructive access requires explicit "
-                "capability and resource allowlists"
-            )
-        policies.append(
-            HttpPrincipalPolicy(
-                principal=principal,
-                token=token,
-                allowed_capabilities=capabilities,
-                allowed_destructive_capabilities=destructive_capabilities,
-                allowed_destructive_resources=destructive_resources,
-            )
-        )
-    return tuple(policies)
+    return tuple(_validated_principal_policy(principal, entry) for principal, entry in document.items())
 
 
 def _bounded_ascii_principal_name(value: str, name: str) -> str:
@@ -433,8 +430,20 @@ class Settings:
         )
         if self.streamable_http:
             if self.http_principals:
-                if len({policy.principal for policy in self.http_principals}) != len(self.http_principals):
-                    raise ConfigurationError("MCP_HTTP_PRINCIPALS principal names must be unique")
+                principals = [policy.principal for policy in self.http_principals]
+                tokens = [policy.token for policy in self.http_principals]
+                if len(set(principals)) != len(principals) or len(set(tokens)) != len(tokens):
+                    raise ConfigurationError("MCP_HTTP_PRINCIPALS principal names and tokens must be unique")
+                for policy in self.http_principals:
+                    _validated_principal_policy(
+                        policy.principal,
+                        {
+                            "token": policy.token,
+                            "allowed_capabilities": list(policy.allowed_capabilities),
+                            "allowed_destructive_capabilities": list(policy.allowed_destructive_capabilities),
+                            "allowed_destructive_resources": list(policy.allowed_destructive_resources),
+                        },
+                    )
             elif not self.http_auth_token or not self.http_principal:
                 raise ConfigurationError("MCP_HTTP_AUTH_TOKEN and MCP_HTTP_PRINCIPAL are required for Streamable HTTP")
             if self.host not in _LOOPBACK_HOSTS:

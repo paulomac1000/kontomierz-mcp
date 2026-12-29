@@ -200,7 +200,7 @@ async def test_pre_io_revalidation_denies_revoked_principal_binding(mock_client)
 
 
 @pytest.mark.asyncio
-async def test_readiness_cache_is_isolated_per_effective_policy(mock_client) -> None:
+async def test_readiness_is_caller_scoped_on_one_shared_dependency_state(mock_client) -> None:
     kernel = _kernel()
     try:
         diagnostic = InvocationContext.authenticated_http("mock-diagnostic")
@@ -213,9 +213,17 @@ async def test_readiness_cache_is_isolated_per_effective_policy(mock_client) -> 
         assert first["dimensions"]["write"] is False
         assert second["dimensions"]["write"] is True
         assert "delete_budget" not in str(first)
+        # One dependency probe result feeds health, discovery, and invocation gating.
+        assert first["dependency_state"] == second["dependency_state"] == "ready"
 
         third = await kernel.readiness_for(operator)
         assert third == second
+
+        await kernel.close()
+        after_close = await kernel.readiness_for(operator)
+        assert after_close["status"] == "not-ready"
+        assert after_close["dimensions"]["process"] is False
+        assert await kernel.readiness() is False
     finally:
         await kernel.close()
 
