@@ -241,7 +241,19 @@ async def test_http_health_routes_include_dependency_readiness_and_explicit_tran
 
         ready = await client.get("/health/ready", headers={"Authorization": f"Bearer {HTTP_TOKEN}"})
         assert ready.status_code == 200
-        assert ready.json() == {"status": "ready"}
+        ready_document = ready.json()
+        assert ready_document["status"] == "ready"
+        assert ready_document["dimensions"] == {
+            "process": True,
+            "transport": True,
+            "auth": True,
+            "read": True,
+            "write": False,
+            "provider": True,
+        }
+        assert ready_document["granted_capabilities"] == ["read"]
+        assert ready_document["dependency_state"] == "ready"
+        assert ready_document["runtime_identity"]["config_revision"] == settings.effective_settings_digest
         assert dependency.probe_calls == 1
 
     mounted = routes[""].app

@@ -23,12 +23,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.CANDIDATE_SHA }}
           fetch-depth: 1
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install hash-locked project quality environment
@@ -62,7 +62,7 @@ jobs:
         run: python scripts/mock_smoke.py
       - name: Upload quality evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quality-evidence-${{ env.CANDIDATE_SHA }}
           path: |
@@ -79,12 +79,12 @@ jobs:
       matrix:
         python: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.CANDIDATE_SHA }}
           fetch-depth: 1
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - name: Install lane-specific hash-locked development graph
@@ -104,12 +104,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.CANDIDATE_SHA }}
           persist-credentials: false
       - name: Resolve trusted ai-skills coordinates from canonical lock
-        id: trusted-ai-skills
+        id: authority
         shell: bash
         run: |
           set -euo pipefail
@@ -131,15 +131,15 @@ jobs:
           print(f"revision={revision.group(1)}")
           PY
       - name: Checkout trusted ai-skills validators
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ steps.trusted-ai-skills.outputs.repository }}
-          ref: ${{ steps.trusted-ai-skills.outputs.revision }}
+          repository: ${{ steps.authority.outputs.repository }}
+          ref: ${{ steps.authority.outputs.revision }}
           path: .trusted/ai-skills
           persist-credentials: false
       - name: Move trusted verifier outside candidate tree
         env:
-          TRUSTED_REVISION: ${{ steps.trusted-ai-skills.outputs.revision }}
+          TRUSTED_REVISION: ${{ steps.authority.outputs.revision }}
         run: |
           set -euo pipefail
           mv .trusted/ai-skills "$RUNNER_TEMP/ai-skills"
@@ -149,26 +149,33 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for path in \
-            skills/afds-doc-writer/validate.py \
-            skills/agents-md-architect/tools/audit_agents_md.py \
-            skills/ci-cd-architect/tools/check_github_actions_policy.py \
-            skills/ci-cd-architect/tools/check_consumer_trust_hygiene.py \
-            skills/mcp-server-architect/tools/inspect_existing_project.py \
-            skills/mcp-server-architect/tools/plan_existing_project.py \
-            skills/mcp-server-architect/tools/capture_mcp_contract.py \
-            skills/mcp-server-architect/tools/compare_mcp_contracts.py \
-            contracts/validate_upstream_contract.py \
-            contracts/validate_live_backend_test_policy.py \
-            contracts/validate_trusted_executable_sources.py \
-            contracts/validate_external_adoption.py \
-            contracts/validate_external_trust_lock.py \
-            skills/ci-cd-architect/tools/check_github_provider_controls.py
-          do
-            digest="$(sha256sum "$RUNNER_TEMP/ai-skills/$path" | awk '{print $1}')"
-            printf 'AUTHORITY_SHA256 %s sha256:%s\n' "$path" "$digest"
-          done
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v6
+          python - "$RUNNER_TEMP/ai-skills" <<'PY'
+          import hashlib
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          paths = (
+              "skills/afds-doc-writer/validate.py",
+              "skills/agents-md-architect/tools/audit_agents_md.py",
+              "skills/ci-cd-architect/tools/check_github_actions_policy.py",
+              "skills/ci-cd-architect/tools/check_consumer_trust_hygiene.py",
+              "skills/mcp-server-architect/tools/inspect_existing_project.py",
+              "skills/mcp-server-architect/tools/plan_existing_project.py",
+              "skills/mcp-server-architect/tools/capture_mcp_contract.py",
+              "skills/mcp-server-architect/tools/compare_mcp_contracts.py",
+              "contracts/validate_upstream_contract.py",
+              "contracts/validate_live_backend_test_policy.py",
+              "contracts/validate_trusted_executable_sources.py",
+              "contracts/validate_external_adoption.py",
+              "contracts/validate_external_trust_lock.py",
+              "skills/ci-cd-architect/tools/check_github_provider_controls.py",
+          )
+          for path in paths:
+              digest = hashlib.sha256((root / path).read_bytes()).hexdigest()
+              print(f"AUTHORITY_SHA256 {path} sha256:{digest}")
+          PY
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install trusted validator lock
@@ -237,7 +244,7 @@ jobs:
           assert document["target_level"] == "L2"
           assert document["sdk_compatibility_claim"] == {
               "package": "mcp",
-              "requirement": "==2.0.0",
+                "requirement": "==2.2.0",
               "status": "exact-pin",
           }
           assert document["discovery"]["unknowns"] == []
@@ -258,12 +265,12 @@ jobs:
     env:
       SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.SOURCE_SHA }}
           fetch-depth: 1
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install hash-locked build environment
@@ -274,7 +281,7 @@ jobs:
           python -m pip install --no-deps --only-binary=:all: --require-hashes \
             -r requirements/build-linux-x64.lock
       - name: Resolve trusted ai-skills contract authority
-        id: artifact-trusted-ai-skills
+        id: authority
         shell: bash
         run: |
           set -euo pipefail
@@ -296,15 +303,15 @@ jobs:
           print(f"revision={revision.group(1)}")
           PY
       - name: Checkout trusted ai-skills contract authority
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ steps.artifact-trusted-ai-skills.outputs.repository }}
-          ref: ${{ steps.artifact-trusted-ai-skills.outputs.revision }}
+          repository: ${{ steps.authority.outputs.repository }}
+          ref: ${{ steps.authority.outputs.revision }}
           path: .trusted/artifact-ai-skills
           persist-credentials: false
       - name: Verify exact contract authority outside candidate tree
         env:
-          TRUSTED_REVISION: ${{ steps.artifact-trusted-ai-skills.outputs.revision }}
+          TRUSTED_REVISION: ${{ steps.authority.outputs.revision }}
         run: |
           set -euo pipefail
           mv .trusted/artifact-ai-skills "$RUNNER_TEMP/artifact-ai-skills"
@@ -373,10 +380,16 @@ jobs:
           cp -R \
             tests scripts .github Dockerfile pyproject.toml live-backend-test-policy.yaml upstream-contract.yaml \
             trusted-executable-sources.lock.yaml /tmp/kontomierz-wheel-test/
-          (
-            cd /tmp/kontomierz-wheel-test
-            "$GITHUB_WORKSPACE/.artifact-test-venv/bin/python" -m pytest -m "not external" -q
+          python - "$GITHUB_WORKSPACE" <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          os.chdir("/tmp/kontomierz-wheel-test")
+          raise SystemExit(
+              subprocess.call([f"{sys.argv[1]}/.artifact-test-venv/bin/python", "-m", "pytest", "-m", "not external", "-q"])
           )
+          PY
       - name: Official Client stdio smoke from runtime-only exact wheel
         run: >-
           .artifact-venv/bin/python scripts/transport_smoke.py stdio
@@ -389,10 +402,11 @@ jobs:
         run: |
           set -euo pipefail
           BASE_IMAGE="$(awk '/^FROM / { print $2; exit }' Dockerfile)"
-          case "$BASE_IMAGE" in
-            *@sha256:*) ;;
-            *) echo "Dockerfile base image must be digest-pinned" >&2; exit 1 ;;
-          esac
+          python - "$BASE_IMAGE" <<'PY'
+          import sys
+          if "@sha256:" not in sys.argv[1]:
+              raise SystemExit("Dockerfile base image must be digest-pinned")
+          PY
           docker pull "$BASE_IMAGE"
           docker build --pull=false \
             --build-arg "EXPECTED_SOURCE_REVISION=${SOURCE_SHA}" \
@@ -453,7 +467,7 @@ jobs:
             sha256sum --check RELEASE_SHA256SUMS
           )
       - name: Upload exact closed release bundle
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-bundle-${{ env.SOURCE_SHA }}
           path: |

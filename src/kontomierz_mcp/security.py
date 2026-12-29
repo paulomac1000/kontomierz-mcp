@@ -79,8 +79,11 @@ class BearerPrincipalMiddleware:
         protected_paths: frozenset[str] | None = None,
     ) -> None:
         self._app = app
-        self._token = settings.http_auth_token.encode("ascii")
-        self._principal = settings.http_principal
+        self._credentials: dict[bytes, str] = (
+            {policy.token.encode("ascii"): policy.principal for policy in settings.http_principals}
+            if settings.http_principals
+            else {settings.http_auth_token.encode("ascii"): settings.http_principal}
+        )
         self._public_paths = public_paths
         # None = fail-closed default: every non-public path authenticates.
         self._protected_paths = protected_paths
@@ -166,7 +169,11 @@ class BearerPrincipalMiddleware:
             )
             await self._reject(send)
             return
-        if not hmac.compare_digest(supplied_bytes, self._token):
+        matched_principal: str | None = None
+        for token_bytes, principal in self._credentials.items():
+            if hmac.compare_digest(supplied_bytes, token_bytes):
+                matched_principal = principal
+        if matched_principal is None:
             emit_boundary_rejection(
                 transport="streamable-http",
                 stage="authentication",
@@ -188,7 +195,7 @@ class BearerPrincipalMiddleware:
                     response_status = status
             await send(message)
 
-        token = bind_invocation_context(InvocationContext.authenticated_http(self._principal))
+        token = bind_invocation_context(InvocationContext.authenticated_http(matched_principal))
         try:
             await self._app(scope, receive, audited_send)
         finally:
@@ -201,7 +208,7 @@ class BearerPrincipalMiddleware:
                 result=protocol_result,
                 route=route,
                 authenticated=True,
-                principal=self._principal,
+                principal=matched_principal,
             )
 
     @staticmethod

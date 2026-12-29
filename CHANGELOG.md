@@ -2,6 +2,54 @@
 
 All notable changes to kontomierz-mcp are recorded here.
 
+## 2.1.0 — unreleased
+
+### Added
+
+- Shared multi-principal Streamable HTTP deployment: `MCP_HTTP_PRINCIPALS` defines immutable
+  server-owned per-principal Bearer policies (token + capability classes + exact destructive
+  allowlists). Each authenticated token is bound to exactly one principal policy; unknown
+  principals fail closed. The single-principal `MCP_HTTP_AUTH_TOKEN`/`MCP_HTTP_PRINCIPAL`
+  configuration remains fully supported and cannot be mixed with `MCP_HTTP_PRINCIPALS`.
+- Principal-aware `tools/list` projection over Streamable HTTP: each caller discovers only
+  capabilities its principal policy authorizes. `describe_kontomierz_capabilities` reports the
+  same effective authority per caller. Invocation authorization is unchanged and remains
+  independently enforced before every backend I/O.
+- Caller-scoped `/health/ready`: returns status, per-dimension readiness (process/transport/
+  auth/read/write/provider), the caller's granted capabilities, dependency state, and the
+  RuntimeIdentity document. Readiness caches are isolated per effective policy so results never
+  cross principal or policy boundaries. `/health/live` remains public and dependency-free.
+- RuntimeIdentity contract on every authenticated boundary (`describe_kontomierz_capabilities`
+  and `/health/ready`): runtime id, OCI source revision, artifact digest, application/core
+  version, effective settings digest (sha256 over non-secret settings and per-principal policy
+  documents including token fingerprints), instance generation, start time, and provenance refs.
+  `KONTOMIERZ_SOURCE_REVISION`, `KONTOMIERZ_OCI_SOURCE_REVISION`, `KONTOMIERZ_ARTIFACT_DIGEST`,
+  and `KONTOMIERZ_IMAGE_DIGEST` are fail-closed operator-declared inputs; `image_digest` is
+  reported as `not-observed` unless the deployment explicitly supplies it. Tokens, the API key,
+  and other credentials never enter the digest.
+
+### Changed
+
+- Authorization policy version is now `principal-scoped-resource-v4`.
+- Streamable HTTP discovery no longer advertises capabilities that the calling principal cannot
+  invoke (defense in depth). This is the intended hardening for shared deployments; single-principal
+  read-only deployments already could not invoke write/destructive tools, and invocation errors
+  are unchanged.
+- Dependency graph: `httpx2==2.12.0`, `mcp==2.2.0`, and rebuilt exact-wheel hash locks for
+  Linux x64 Python 3.11/3.12/3.13 plus the build lock, resolving all open pip-audit findings
+  (including CVE-2026-59951 and the mcp/httpx2/pyjwt/opentelemetry advisories). GitHub Actions
+  pins updated to setup-python v7.1.0, upload-artifact v7.0.2, download-artifact v8.0.2, and
+  Docker base `python:3.12.13-slim` with a verified digest (dependency PR consolidation:
+  #9, #12, #14).
+
+### Compatibility
+
+- stdio public contract is unchanged: 27 tools, identical input schemas.
+- Streamable HTTP tool input schemas are unchanged; discovery projection and readiness response
+  shape are the observable changes, both documented in the tool contract.
+- `mcp==2.2.0` is the tested SDK lane; the official-client stdio and authenticated Streamable
+  HTTP smoke tests run against the exact installed artifact.
+
 ## 2.0.0 — 2026-08-18
 
 ### Breaking changes

@@ -1,5 +1,5 @@
 ---
-description: Defines production verification, release evidence, external provider controls, and operator handoff for the merged 2.0.0 baseline.
+description: Defines production verification, release evidence, external provider controls, and operator handoff for the merged baseline and the 2.1.0 shared-deployment candidate.
 doc_id: guide.kontomierz-production-readiness
 type: guide
 status: evolving
@@ -25,7 +25,7 @@ The runtime fails closed by default:
 - authenticated readiness performs only bounded dependency work;
 - completion-uncertain mutations are non-retryable and require reconciliation;
 - application-dispatched invocations are audited without credentials, raw arguments, or protected result bodies;
-- production metadata pins `mcp==2.0.0` and the exact-artifact path uses hash-locked dependency graphs.
+- production metadata pins `mcp==2.2.0` and the exact-artifact path uses hash-locked dependency graphs rebuilt on 2026-12-29 after pip-audit advisories revoked the 2.0.0 lane.
 
 Repository-owned green CI is necessary but is not equivalent to provider-backed adoption. The remaining external controls are described below.
 

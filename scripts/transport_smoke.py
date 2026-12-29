@@ -13,6 +13,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from kontomierz_mcp.authorization import AUTHORIZATION_POLICY_VERSION
 from kontomierz_mcp.manifests import TOOL_DEFINITIONS
 
 _HTTP_TOKEN = "transport-smoke-auth-token-0000000000000000"
@@ -35,8 +36,16 @@ def _input_schema(tool) -> dict[str, object]:
 async def _assert_contract(client, *, http: bool) -> None:
     listing = await client.list_tools()
     discovered = {tool.name: tool for tool in listing.tools}
-    assert set(discovered) == set(TOOL_DEFINITIONS)
-    for name, definition in TOOL_DEFINITIONS.items():
+    # HTTP discovery is projected per principal; the read-only HTTP smoke principal
+    # must discover only the capabilities it can invoke.
+    expected_catalog = {
+        name
+        for name, definition in TOOL_DEFINITIONS.items()
+        if not http or definition.manifest.side_effects in {"read", "none"}
+    }
+    assert set(discovered) == expected_catalog
+    for name in expected_catalog:
+        definition = TOOL_DEFINITIONS[name]
         tool = discovered[name]
         assert tool.description == definition.description
         schema = _input_schema(tool)
@@ -49,8 +58,14 @@ async def _assert_contract(client, *, http: bool) -> None:
     assert capabilities.is_error is False
     document = capabilities.structured_content["data"]
     assert document["schema_version"] == "3.0.0"
-    assert document["authorization_policy"] == "single-account-resource-v3"
+    assert document["authorization_policy"] == AUTHORIZATION_POLICY_VERSION
     assert set(document["tools"]) == set(TOOL_DEFINITIONS)
+    active = {name for name, contract in document["tools"].items() if contract["manifest"]["active_state"] == "active"}
+    if http:
+        # Capability projection keeps discovery and describe authority identical per principal.
+        assert active == set(discovered)
+    else:
+        assert active <= set(discovered)
     assert document["tools"]["create_wallet"]["manifest"]["active_state"] == "disabled"
     if http:
         assert document["http_state_mode"] == "stateless"

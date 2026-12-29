@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from .config import Settings
+from .config import HttpPrincipalPolicy, Settings
 from .errors import ApplicationError, ErrorCode
 from .manifest_types import ToolManifest
 from .security import InvocationContext
 
 CapabilityClass = Literal["read", "write", "destructive"]
-AUTHORIZATION_POLICY_VERSION = "single-account-resource-v3"
+AUTHORIZATION_POLICY_VERSION = "principal-scoped-resource-v4"
 
 _RESOURCE_BINDINGS: dict[str, tuple[str, str | None]] = {
     "list_accounts": ("account", None),
@@ -154,15 +153,13 @@ class AuthorizationPolicy:
             return False, "principal transport does not match the active deployment transport"
 
         if context.transport == "streamable-http":
-            if not hmac.compare_digest(context.principal, self._settings.http_principal):
+            policy = self._settings.http_policy_for(context.principal)
+            if policy is None:
                 return False, "HTTP principal is not bound to this deployment"
-            if capability_class not in self._settings.http_allowed_capabilities:
-                return False, f"capability class {capability_class} is not allowed for the HTTP principal"
-            if (
-                capability_class == "destructive"
-                and manifest.name not in self._settings.http_allowed_destructive_capabilities
-            ):
-                return False, "destructive capability is not explicitly allowlisted for the HTTP principal"
+            if capability_class not in policy.allowed_capabilities:
+                return False, f"capability class {capability_class} is not allowed for this HTTP principal"
+            if capability_class == "destructive" and manifest.name not in policy.allowed_destructive_capabilities:
+                return False, "destructive capability is not explicitly allowlisted for this HTTP principal"
             return True, "principal and exact capability are authorized"
 
         if not context.principal.startswith("local-process:"):
@@ -173,6 +170,10 @@ class AuthorizationPolicy:
         ):
             return False, "destructive capability is not explicitly allowlisted for the stdio principal"
         return True, "local process principal and exact capability are authorized"
+
+    def http_policy_for(self, principal: str) -> HttpPrincipalPolicy | None:
+        """Return the immutable HTTP policy bound to an authenticated principal."""
+        return self._settings.http_policy_for(principal)
 
     def capability_allowed(self, context: InvocationContext, manifest: ToolManifest) -> bool:
         """Return whether the capability is discoverable before resource arguments are known."""
@@ -202,20 +203,18 @@ class AuthorizationPolicy:
                 digest,
             )
 
-        if (
-            context.transport == "streamable-http"
-            and capability_class == "destructive"
-            and resource_identity not in self._settings.http_allowed_destructive_resources
-        ):
-            return self._decision(
-                False,
-                "destructive resource is not explicitly allowlisted for the HTTP principal",
-                manifest,
-                capability_class,
-                target_identity,
-                resource_identity,
-                digest,
-            )
+        if context.transport == "streamable-http" and capability_class == "destructive":
+            policy = self._settings.http_policy_for(context.principal)
+            if policy is None or resource_identity not in policy.allowed_destructive_resources:
+                return self._decision(
+                    False,
+                    "destructive resource is not explicitly allowlisted for this HTTP principal",
+                    manifest,
+                    capability_class,
+                    target_identity,
+                    resource_identity,
+                    digest,
+                )
         if (
             context.transport == "stdio"
             and capability_class == "destructive"

@@ -25,7 +25,7 @@ Successful tools return structured content with `data` and `_meta`. Metadata con
 
 Each governed manifest declares `max_response_bytes`; the current default is 1 MiB and the kernel measures the final UTF-8 JSON document, including `_meta`, before returning it. Oversized read results fail closed with a bounded error and a narrowing/pagination suggestion. If a write has already completed but its returned representation is oversized, the kernel does not convert that completed mutation into a retry-provoking failure; it replaces the data with a small `completed`/`response_omitted`/`reconciliation_required` marker.
 
-When Kontomierz confirms a create with an empty body and therefore supplies no stable identity, the adapter does **not** guess a resource ID from non-unique descriptions, categories, or other attributes and does **not** report a normal success marker. It raises a non-retryable ambiguous write outcome, which the invocation kernel exposes as `AMBIGUOUS_OUTCOME`; callers must reconcile state with the corresponding list tool before any dependent mutation or retry.
+When Kontomierz confirms a create with an empty body and therefore supplies no stable identity, the adapter does **not** guess a resource ID from non-unique descriptions, categories, or other attributes. Budget and schedule creates return a success marker with `reconciliation_required: true`; a money-transaction create with an empty success body is treated as completion-uncertain and raises the non-retryable ambiguous write outcome, which the invocation kernel exposes as `AMBIGUOUS_OUTCOME`. In both cases callers must reconcile state with the corresponding list tool before any dependent mutation or retry.
 
 The upstream adapter separately caps any decoded Kontomierz response body at 4 MiB while streaming it. It rejects an oversized declared `Content-Length` or a streamed body that crosses the limit before JSON decoding. If this happens after a successful mutation response begins, the write remains classified as potentially completed and is normalized to the normal ambiguous-outcome path.
 
@@ -47,7 +47,11 @@ A transient read error may be marked retryable for a caller-controlled retry. A 
 
 ## Transport identity and HTTP policy
 
-Stdio uses a process-derived local principal. Streamable HTTP requires a server-owned Bearer token and principal mapping. Both values are bounded visible ASCII and are validated without silently trimming process-environment credentials. Authentication occurs before MCP handling and before any readiness request that may trigger dependency network I/O. `/health/live` is the only public HTTP route and performs no dependency call. Neither the write gate, principal, capability allowlist, destructive resource allowlist, target identity, nor any future approval record may be supplied as a tool argument.
+Stdio uses a process-derived local principal. Streamable HTTP requires server-owned Bearer credentials: either the single-principal mapping (`MCP_HTTP_AUTH_TOKEN` + `MCP_HTTP_PRINCIPAL` + one capability policy) or the shared multi-principal mapping (`MCP_HTTP_PRINCIPALS`), which binds each principal to an immutable token, capability-class policy, and exact destructive allowlists. The modes cannot be mixed. Credentials are bounded visible ASCII and are validated without silently trimming process-environment credentials. Authentication occurs before MCP handling and before any readiness request that may trigger dependency network I/O. `/health/live` is the only public HTTP route and performs no dependency call. Neither the write gate, principal, capability allowlist, destructive resource allowlist, target identity, nor any future approval record may be supplied as a tool argument.
+
+`tools/list` over Streamable HTTP is projected per authenticated principal: a caller discovers only the capabilities its policy can invoke, matching `describe_kontomierz_capabilities`. This is defense in depth; invocation authorization is independently enforced before every backend I/O, and denial responses are unchanged. Readiness (`/health/ready`) returns a caller-scoped document — status, per-dimension readiness, granted capabilities, dependency state, and the RuntimeIdentity — never another principal's policy; its caches are isolated per effective policy. Readiness performs no mutations.
+
+Every authenticated boundary reports a RuntimeIdentity: stable runtime id, OCI source revision, artifact digest, application/core version, effective settings digest, instance generation, and start time. `KONTOMIERZ_SOURCE_REVISION`, `KONTOMIERZ_OCI_SOURCE_REVISION`, `KONTOMIERZ_ARTIFACT_DIGEST`, and `KONTOMIERZ_IMAGE_DIGEST` are fail-closed operator-declared deployment inputs; `image_digest` is `not-observed` unless the deployment supplies it, because a running image cannot know its own external registry digest without a qualified provenance mechanism. Consumers pin and verify the delivered artifact through the exact-artifact release bundle, not through server self-reporting.
 
 Streamable HTTP is stateless and loopback-only. The application intentionally supplies Host and Origin allowlists to the official SDK and bounds the request body with `MCP_HTTP_MAX_REQUEST_BODY_BYTES`. Missing, duplicate, malformed, oversized, or incorrect Bearer credentials fail before tool dispatch. Invalid Host, cross-origin Origin, oversized bodies, and unauthenticated `/health/ready` requests are also rejected before operation/dependency I/O.
 
@@ -59,10 +63,25 @@ Each application-dispatched invocation creates exactly one bounded structured se
 
 The audit logger owns an INFO-capable handler and does not inherit the ordinary application `LOG_LEVEL`, so `LOG_LEVEL=WARNING` or stricter does not suppress invocation audit records. Audit emission is result-preserving fail-open: a logger failure after operation I/O must not transform a completed mutation into an application error that could trigger a dangerous retry. A bounded stderr failure signal is attempted when audit emission itself raises.
 
+## Ambiguous-write reconciliation
+
+The server never repeats a mutation whose completion is unknown. Callers and operators reconcile the exact target and resource state with bounded authorized reads before any dependent mutation or retry. The supported outcome classes are distinct:
+
+1. **Confirmed rejection** — the upstream refused the mutation before any effect (for example a fictitious account or schema-invalid resource). The error carries its deterministic code; no reconciliation is required beyond reading the error.
+2. **Confirmed successful create without a stable returned identity** — upstream confirmed `201` with an empty body (budget and schedule creates). The result is a success marker with `reconciliation_required: true`; the caller must locate the created resource with the corresponding list tool (using the submitted unique `client_assigned_id` or the submitted description/month as a bounded search hint) before any dependent mutation. This is not an ambiguous outcome.
+3. **`AMBIGUOUS_OUTCOME`** — a started write whose completion could not be established: deadline expiry after operation start, transport loss, malformed or oversized successful mutation response, or ambiguous upstream failure. The result is non-retryable with a reconciliation suggestion; the audit event marks the outcome ambiguous.
+4. **Independently reconciled success** — a bounded authorized readback (detail/list of the exact resource identity or correlation marker) proves the intended effect exists. Dependent work may proceed.
+5. **Independently reconciled absence** — the readback proves the effect did not occur; the original operation may then be deliberately retried as a new, explicitly authorized attempt.
+6. **UNKNOWN** — when the reconciliation readback itself cannot establish state (for example repeated upstream unavailability or the resource identity is not resolvable), the outcome remains UNKNOWN: the operator must resolve it through bounded authorized means; no automatic or model-initiated retry is permitted.
+
+The historical R9 integration probe (a `create_schedule` attempt against a fictitious account during issue #15 investigation) remains classified as UNKNOWN-outcome evidence with containment applied; it is not retroactively relabeled successful.
+
 ## Pagination
 
 The upstream has not provided a reliable total or continuation token. Results expose `items_in_page`, `may_have_more`, and `next_page_hint`. A full page is only a hint and never a claim that a next page exists.
 
 ## Versioning and compatibility
 
-These breaking changes are released as `2.0.0` because this revision removes legacy SSE and the REST bridge, changes public date, response metadata, pagination, and update semantics, switches the HTTP adapter to native async I/O, and strengthens destructive authorization. The 1.x contract is not claimed to remain compatible.
+These breaking changes were released as `2.0.0` because that revision removes legacy SSE and the REST bridge, changes public date, response metadata, pagination, and update semantics, switches the HTTP adapter to native async I/O, and strengthens destructive authorization. The 1.x contract is not claimed to remain compatible.
+
+Version `2.1.0` keeps every tool input schema, the stdio catalog, and the invocation error contract unchanged. It adds principal-scoped HTTP authorization, per-principal discovery projection, the caller-scoped readiness document, and the RuntimeIdentity document, and pins the tested SDK lane to `mcp==2.2.0`. The observable HTTP changes are intentional hardening for shared deployments and are documented above.

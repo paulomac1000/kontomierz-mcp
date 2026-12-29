@@ -28,9 +28,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout trusted default branch for ancestry proof
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Require release SHA to be the trusted default-branch tip
@@ -38,6 +38,7 @@ jobs:
           set -euo pipefail
           git cat-file -e "$HEAD_SHA^{commit}"
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git rev-parse origin/main)" = "$HEAD_SHA"
       - name: Require protected release environment policy
         env:
           GH_TOKEN: ${{ github.token }}
@@ -83,7 +84,7 @@ jobs:
               raise SystemExit("release environment must use protected-branch policy, not an unrestricted custom policy")
           PY
       - name: Download closed release bundle from successful CI
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           github-token: ${{ github.token }}
           run-id: ${{ env.SOURCE_RUN_ID }}
@@ -117,7 +118,7 @@ jobs:
       QUARANTINE_REPOSITORY: ${{ vars.QUARANTINE_REPOSITORY }}
     steps:
       - name: Download closed release bundle from successful CI
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           github-token: ${{ github.token }}
           run-id: ${{ env.SOURCE_RUN_ID }}
@@ -181,7 +182,12 @@ jobs:
           docker tag "$SOURCE" "$TAG"
           docker push "$TAG"
           DIGEST="$(docker buildx imagetools inspect "$TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          case "$DIGEST" in sha256:[0-9a-f][0-9a-f]*) ;; *) exit 1 ;; esac
+          python - "$DIGEST" <<'PY'
+          import re
+          import sys
+          if re.fullmatch(r"sha256:[0-9a-f]{64}", sys.argv[1]) is None:
+              raise SystemExit("invalid quarantined image digest")
+          PY
           test "${#DIGEST}" -eq 71
           docker image rm "$TAG" "$SOURCE" >/dev/null 2>&1 || true
           docker pull "$REFERENCE@$DIGEST"
@@ -220,7 +226,12 @@ jobs:
           test -n "$QUARANTINE_REF"
           test -n "$QUARANTINE_DIGEST"
           test "$QUARANTINE_REF" != "$IMAGE"
-          case "$QUARANTINE_DIGEST" in sha256:[0-9a-f][0-9a-f]*) ;; *) exit 1 ;; esac
+          python - "$QUARANTINE_DIGEST" <<'PY'
+          import re
+          import sys
+          if re.fullmatch(r"sha256:[0-9a-f]{64}", sys.argv[1]) is None:
+              raise SystemExit("invalid quarantined image digest")
+          PY
           test "${#QUARANTINE_DIGEST}" -eq 71
           echo "reference=$QUARANTINE_REF" >> "$GITHUB_OUTPUT"
           echo "digest=$QUARANTINE_DIGEST" >> "$GITHUB_OUTPUT"
@@ -264,7 +275,7 @@ jobs:
           printf '%s\n' "$IMAGE@$SHA_DIGEST" | tee IMAGE_DIGEST
       - name: Attest promotion of the quarantined CI-tested digest
         id: attest
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.digest.outputs.digest }}
@@ -278,7 +289,7 @@ jobs:
               "quarantine_digest": "${{ needs.quarantine.outputs.digest }}"
             }
       - name: Upload promotion evidence
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: promotion-evidence-${{ env.HEAD_SHA }}
           path: |

@@ -2,10 +2,42 @@
 
 from __future__ import annotations
 
+import json
 import os
 from urllib.request import Request, urlopen
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _ready_token() -> str:
+    """Resolve the Bearer credential for the readiness probe; fail closed on ambiguity."""
+    legacy_token: str = os.environ.get("MCP_HTTP_AUTH_TOKEN", "")
+    if legacy_token:
+        return legacy_token
+    raw = os.environ.get("MCP_HTTP_PRINCIPALS", "")
+    if not raw.strip():
+        return ""
+    try:
+        document = json.loads(raw)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(document, dict) or not document:
+        return ""
+    selected = os.environ.get("MCP_HTTP_HEALTHCHECK_PRINCIPAL", "")
+    if selected:
+        entry = document.get(selected)
+        if isinstance(entry, dict) and isinstance(entry.get("token"), str):
+            token: str = entry["token"]
+            return token
+        return ""
+    if len(document) == 1:
+        entry = next(iter(document.values()))
+        if isinstance(entry, dict) and isinstance(entry.get("token"), str):
+            solo_token: str = entry["token"]
+            return solo_token
+    # Multiple principals without an explicit selection: refuse to guess which
+    # credential the healthcheck should present.
+    return ""
 
 
 def _http_ready() -> bool:
@@ -18,7 +50,7 @@ def _http_ready() -> bool:
         return False
     if not 1 <= port <= 65535:
         return False
-    token = os.environ.get("MCP_HTTP_AUTH_TOKEN", "")
+    token = _ready_token()
     if not token:
         return False
     host_literal = f"[{host}]" if ":" in host else host

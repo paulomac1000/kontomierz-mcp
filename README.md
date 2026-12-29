@@ -7,7 +7,7 @@
 
 MCP (Model Context Protocol) server for [Kontomierz.pl](https://kontomierz.pl/) — a Polish personal-finance platform. It exposes 27 tools for accounts, transactions, budgets, scheduled payments, reference data, charts, and wealth history so MCP-compatible assistants can work with Kontomierz through one local server.
 
-Version **2.0.0** replaces the old SSE/REST bridge with **stdio** and authenticated, loopback-only **Streamable HTTP**. Public dates are ISO `YYYY-MM-DD`, budget months are `YYYY-MM`, and write operations are disabled unless the server operator explicitly enables them.
+Version **2.1.0** replaces the old SSE/REST bridge with **stdio** and authenticated, loopback-only **Streamable HTTP**, and adds server-enforced principal-scoped authorization for shared deployments. Public dates are ISO `YYYY-MM-DD`, budget months are `YYYY-MM`, and write operations are disabled unless the server operator explicitly enables them.
 
 ## Requirements
 
@@ -133,6 +133,23 @@ export ENABLE_WRITE_OPERATIONS=1
 
 Authentication never grants write access by itself.
 
+### Shared multi-principal deployment
+
+For a shared deployment (for example a read-only diagnostic principal plus a full operator principal in one provider process), define `MCP_HTTP_PRINCIPALS` as a JSON object mapping each principal to its immutable server-owned policy. The single-principal variables above must not be set in this mode.
+
+```bash
+export MCP_HTTP_PRINCIPALS='{
+  "shared-diagnostic": {"token": "<32+ visible ASCII chars>", "allowed_capabilities": ["read"]},
+  "shared-operator": {"token": "<different 32+ chars>", "allowed_capabilities": ["read", "write"]}
+}'
+export ENABLE_WRITE_OPERATIONS=1
+kontomierz-mcp
+```
+
+Each token authenticates to exactly one principal policy; unknown principals fail closed. A diagnostic principal stays read-only even when a separate operator principal holds `write` plus the operator gate. `tools/list` is projected per caller (a read-only principal discovers only read capabilities), `describe_kontomierz_capabilities` reports the same effective authority, and `/health/ready` returns a caller-scoped readiness document that never exposes another principal's policy. Invocation authorization remains independently enforced before every backend I/O.
+
+Destructive classes in a principal policy additionally require that principal's exact `allowed_destructive_capabilities` and `allowed_destructive_resources`, and mutations always require the independent `ENABLE_WRITE_OPERATIONS` gate.
+
 ## Docker
 
 The Dockerfile intentionally does **not** rebuild the project from arbitrary source. It consumes the verified `dist/` wheel, runtime wheelhouse, runtime lock, checksums, and `SOURCE_REVISION` produced by the exact-artifact path, then runs the server as a non-root user.
@@ -215,7 +232,7 @@ The governed catalog in `src/kontomierz_mcp/tool_definitions*.py` is the source 
 
 ## Public Contract
 
-Version 2.0.0 intentionally tightens the MCP surface:
+Version 2.0.0 tightened the MCP surface; version 2.1.0 preserves these properties and adds principal-scoped HTTP authorization:
 
 - tool input objects are closed (`additionalProperties: false`);
 - scalar types are strict rather than cross-coerced;
@@ -270,11 +287,26 @@ All configuration is via environment variables; `.env.example` is the complete t
 |---|---|
 | `MCP_STDIO_ALLOWED_DESTRUCTIVE_CAPABILITIES` | Exact destructive capability IDs allowed over stdio |
 | `MCP_STDIO_ALLOWED_DESTRUCTIVE_RESOURCES` | Exact destructive resource IDs allowed over stdio |
-| `MCP_HTTP_AUTH_TOKEN` | Required high-entropy Bearer token for HTTP |
-| `MCP_HTTP_PRINCIPAL` | Stable server-owned identity mapped to the HTTP token |
-| `MCP_HTTP_ALLOWED_CAPABILITIES` | HTTP capability classes; defaults to `read` |
+| `MCP_HTTP_AUTH_TOKEN` | Single-principal mode: high-entropy Bearer token for HTTP |
+| `MCP_HTTP_PRINCIPAL` | Single-principal mode: stable server-owned identity mapped to the token |
+| `MCP_HTTP_ALLOWED_CAPABILITIES` | Single-principal mode: HTTP capability classes; defaults to `read` |
 | `MCP_HTTP_ALLOWED_DESTRUCTIVE_CAPABILITIES` | Exact destructive capability IDs allowed over HTTP |
 | `MCP_HTTP_ALLOWED_DESTRUCTIVE_RESOURCES` | Exact destructive resource IDs allowed over HTTP |
+| `MCP_HTTP_PRINCIPALS` | Shared mode: JSON map of principal → {token, allowed_capabilities, destructive allowlists} |
+| `MCP_HTTP_HEALTHCHECK_PRINCIPAL` | Shared mode: principal whose token the container healthcheck presents (required with 2+ principals) |
+
+### Runtime identity (operator-declared provenance)
+
+| Variable | Purpose |
+|---|---|
+| `KONTOMIERZ_SOURCE_REVISION` | 40-hex source revision of the deployed artifact |
+| `KONTOMIERZ_OCI_SOURCE_REVISION` | 40-hex OCI image revision label value |
+| `KONTOMIERZ_ARTIFACT_DIGEST` | `sha256:<64 hex>` of the installed wheel |
+| `KONTOMIERZ_IMAGE_DIGEST` | `sha256:<64 hex>` of the deployed image; reported as operator-declared |
+
+These are reported in the RuntimeIdentity document on authenticated boundaries. They are
+declared by the deployment, never guessed by the server; `image_digest` stays `not-observed`
+unless explicitly provided.
 
 ## Security
 
@@ -282,6 +314,7 @@ All configuration is via environment variables; `.env.example` is the complete t
 - **Exact destructive authorization.** Destructive operations need explicit capability and resource allowlists; wildcard resources are rejected.
 - **Loopback-only HTTP.** Remote HTTP binding is rejected. `/mcp` and `/health/ready` require Bearer authentication.
 - **Server-owned identity.** Principals, target identity, capability policy, resource allowlists, and write enablement cannot come from model-controlled tool arguments.
+- **Principal-scoped authorization.** In shared mode each Bearer token maps to one immutable principal policy; a diagnostic principal stays read-only even when a separate operator principal holds `write`.
 - **No automatic mutation retries.** Completion-uncertain writes remain `AMBIGUOUS_OUTCOME` until reconciled.
 - **Bounded data.** Inputs, request bodies, upstream responses, tool responses, and audit events are bounded.
 - **Protected audit.** Invocation audit records exclude API keys, Bearer tokens, raw protected results, and raw arguments.
@@ -323,15 +356,15 @@ Formal L2+/`adopted` status is intentionally separate from merge status and requ
 
 ## Compatibility
 
-Version 2.0.0 is intentionally incompatible with the legacy 1.x transport and public contract. In particular, SSE and the unauthenticated REST bridge are gone, dates/months are canonicalized, pagination semantics are conservative, update omission differs from an explicit empty string, destructive operations have exact allowlists, and result metadata no longer exposes internal target identity.
+Version 2.0.0 was intentionally incompatible with the legacy 1.x transport and public contract. In particular, SSE and the unauthenticated REST bridge are gone, dates/months are canonicalized, pagination semantics are conservative, update omission differs from an explicit empty string, destructive operations have exact allowlists, and result metadata no longer exposes internal target identity.
 
 ## Quick Reference
 
 | Metric | Value |
 |---|---|
-| Version | 2.0.0 |
+| Version | 2.1.0 |
 | Python | 3.11+; exact Linux x64 CI locks for 3.11–3.13 |
-| MCP SDK | `mcp==2.0.0` |
+| MCP SDK | `mcp==2.2.0` |
 | Tools | 27: 12 READ, 11 WRITE, 4 DESTRUCTIVE |
 | Transports | stdio; authenticated loopback Streamable HTTP |
 | Default mode | read-only stdio |
