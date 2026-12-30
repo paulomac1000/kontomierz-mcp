@@ -7,38 +7,98 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _workflow() -> dict:
+    return yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
+
+
+def _triggers(workflow: dict) -> dict:
+    # PyYAML parses the YAML 1.1 `on` key as boolean True.
+    return workflow.get("on") or workflow.get(True) or {}
+
+
+def _flatten(value: object) -> str:
+    if isinstance(value, str):
+        return value + "\n"
+    if isinstance(value, dict):
+        return "".join(_flatten(item) for item in value.values())
+    if isinstance(value, list):
+        return "".join(_flatten(item) for item in value)
+    return ""
+
+
 def _job_text(name: str) -> str:
-    workflow = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
-    return yaml.safe_dump(workflow["jobs"][name], sort_keys=True)
+    workflow = _workflow()
+    return _flatten(workflow["jobs"][name])
+
+
+def test_publication_is_explicitly_tag_gated_not_automatic_on_ci() -> None:
+    workflow = _workflow()
+    triggers = _triggers(workflow)
+    # The retired workflow_run trigger auto-published on every main CI run.
+    assert "workflow_run" not in triggers
+    assert triggers["push"]["tags"] == ["v*"]
+    assert "workflow_dispatch" in triggers
+    assert "release_ref" in triggers["workflow_dispatch"]["inputs"]
 
 
 def test_privileged_publisher_never_loads_or_executes_candidate_artifact() -> None:
     publish = _job_text("publish")
     assert "actions/checkout" not in publish
-    assert "actions/download-artifact" not in publish
+    assert "kontomierz-mcp-image" not in publish
     assert "docker load" not in publish
     assert "docker run" not in publish
-    assert "environment: release" in publish
-    assert "docker buildx imagetools create" in publish
+    assert "docker buildx build" not in publish
+    assert _workflow()["jobs"]["publish"].get("environment") == "release"
+    assert "skopeo copy --all --preserve-digests" in publish
+    assert "--src-authfile" in publish
+    assert "--dest-authfile" in publish
+    assert "REF_CONFLICT" in publish
+    assert "REF_UNOBSERVABLE" in publish
+    assert "RELEASE_TAG_STALE" in _job_text("validate")
 
 
-def test_quarantine_stage_is_unprivileged_and_smokes_exact_registry_digest() -> None:
-    workflow = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
+def test_quarantine_stage_transfers_verified_data_without_candidate_execution() -> None:
+    workflow = _workflow()
     quarantine = workflow["jobs"]["quarantine"]
-    text = yaml.safe_dump(quarantine, sort_keys=True)
-    assert quarantine["permissions"] == {"actions": "read", "contents": "read"}
-    assert "docker load" in text
-    assert "docker run" in text
+    text = _flatten(quarantine)
+    assert quarantine["permissions"] == {"actions": "read", "contents": "read", "packages": "write"}
+    assert quarantine.get("environment") == "quarantine"
+    assert "docker load" not in text
+    assert "docker run" not in text
+    assert "docker build" not in text
+    assert "skopeo copy --all --preserve-digests" in text
+    assert "ARCHIVE_IDENTITY_AMBIGUOUS" in text
+    assert "REF_UNOBSERVABLE" in text
+    # Fleet-sanctioned quarantine isolation contract: ghcr.io only with a
+    # distinct *-quarantine namespace; the production repository is refused.
+    validate = _job_text("validate")
+    assert "QUARANTINE_INVALID: ghcr.io quarantine must use a distinct" in validate
+    assert 'test "${QUARANTINE_REPOSITORY,,}" != "${PRODUCTION_REPOSITORY,,}"' in validate
+    assert "MCP_QUARANTINE_REGISTRY" in validate
+
+
+def test_read_only_verification_job_smokes_exact_quarantined_digest() -> None:
+    workflow = _workflow()
+    verify = workflow["jobs"]["verify-quarantine"]
+    text = _flatten(verify)
+    assert set(verify["permissions"]) == {"actions", "contents", "packages"}
+    assert verify["permissions"]["packages"] == "read"
     assert "docker pull" in text
-    assert "QUARANTINE_TOKEN" in text
+    assert "docker run --rm --entrypoint python" in text
     assert "org.opencontainers.image.revision" in text
+    assert verify.get("needs") == ["validate", "quarantine"]
+    assert workflow["jobs"]["publish"]["needs"] == ["validate", "quarantine", "verify-quarantine"]
 
 
-def test_release_gate_requires_release_sha_to_be_default_branch_tip() -> None:
-    workflow = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
-    text = yaml.safe_dump(workflow, sort_keys=True)
-    assert 'test "$(git rev-parse HEAD)" = "$HEAD_SHA"' in text
-    assert "merge-base" not in text
+def test_release_gate_binds_tag_to_version_and_main_ancestry() -> None:
+    validate = _job_text("validate")
+    assert "git merge-base --is-ancestor" in validate
+    assert 'test "$release_tag" = "v$version"' in validate
+    assert "RELEASE_TAG_STALE" in validate
+    assert 'test "$(git rev-parse HEAD)" = "$revision"' in validate
+    # production promotion requires a release tag
+    publish = _flatten(_workflow()["jobs"]["publish"])
+    assert "needs.validate.outputs.release_tag != ''" in publish
 
 
 def test_exact_artifact_build_binds_image_to_full_source_revision() -> None:

@@ -18,16 +18,18 @@ def _not_implemented(requirement: str) -> None:
 
 def test_release_environment_is_administratively_protected() -> None:
     _not_implemented(
-        "GitHub release environment must exist with required reviewers, prevent-self-review, "
-        "and protected-branch policy"
+        "GitHub quarantine and release environments must exist with deployment branch "
+        "policies limited to main and v* tags; the v* release tag is bound to the pyproject "
+        "version and main ancestry"
     )
 
 
 def test_quarantine_registry_credentials_are_isolated_from_production() -> None:
     _not_implemented(
-        "repository administrators must provision QUARANTINE_REGISTRY/QUARANTINE_REPOSITORY and a "
-        "QUARANTINE_TOKEN whose authority can mutate only the isolated quarantine registry/repository "
-        "and cannot mutate the production GHCR package"
+        "repository variables MCP_QUARANTINE_REGISTRY/MCP_QUARANTINE_REPOSITORY must point at the "
+        "distinct *-quarantine GHCR namespace; optionally provision read-only "
+        "MCP_QUARANTINE_READ_USERNAME/MCP_QUARANTINE_READ_TOKEN (fine-grained PAT) to restore "
+        "per-side credential isolation"
     )
 
 

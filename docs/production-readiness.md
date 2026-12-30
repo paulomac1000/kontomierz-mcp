@@ -122,23 +122,44 @@ A fresh provider check after the 2.0.0 merge still reports `main` as unprotected
 
 ## Release trust boundary
 
-The release design separates verification, unprivileged candidate execution, and production write authority.
+Publication is explicit and tag-gated: pushing a `v*` tag (or dispatching `release_ref` = the tag or a full main-reachable SHA for rehearsal) starts `Publish tested image`. The retired automatic `workflow_run` trigger no longer publishes on every main CI run. The design follows the fleet-sanctioned mechanism proven in `local-home-devices-mcp` (short-lived job `GITHUB_TOKEN` for the transfer stage, separate read-only verification, protected registry-to-registry promotion that never executes candidate bytes).
 
-1. **verify-artifact** is read-only. It requires the release source revision to be the exact trusted default-branch tip, verifies the release-environment policy expected by the workflow, downloads the closed CI bundle, and validates checksums/source identity without executing repository content.
-2. **quarantine** loads and smokes the exact tested image while remaining unprivileged to the production package. It pushes to an isolated non-GHCR quarantine registry, resolves an immutable digest, pulls that digest again, verifies source-revision identity, and smoke-tests the pulled object.
-3. **publish** runs behind the protected `release` environment. It receives only the immutable quarantine reference/digest, does not checkout repository code or execute the CI archive, promotes the exact digest to production GHCR using registry tooling, verifies the resulting digest, and emits a promotion attestation.
+1. **validate** is read-only. It resolves the immutable release identity from the `v*` tag or full SHA, proves `main` ancestry (`git merge-base --is-ancestor`), requires the tag to equal `v<pyproject version>`, refuses a stale re-publication that would regress the `latest` alias (`RELEASE_TAG_STALE`), renders `CHANGELOG.md` release notes as integrity-checked data, locates the successful CI `push` run for that exact revision, downloads the closed `release-bundle-<revision>` artifact, verifies `SHA256SUMS`, `RELEASE_SHA256SUMS`, `SOURCE_REVISION`, `IMAGE_METADATA.json` (source + wheel digest), computes the image archive content digest, and validates the quarantine coordinates.
+2. **quarantine** (`environment: quarantine`, short-lived job `GITHUB_TOKEN` with `packages: write`) transfers the exact tested OCI archive as verified DATA with `skopeo copy --all --preserve-digests` into the isolated `ghcr.io/<owner>/kontomierz-mcp-quarantine` namespace (`*-quarantine`, never the production repository). It refuses non-single-image or ambiguous archives, classifies the remote reference with a strict reference-bound three-state check (present / confirmed absent / unobservable), and verifies the pushed manifest and config fingerprints. No candidate checkout, build, `docker load`, or execution occurs in this job.
+3. **verify-quarantine** (`packages: read` only) pulls the exact quarantined digest, verifies the `org.opencontainers.image.revision` label, and smoke-tests the pulled image (non-root, `kontomierz_mcp.__version__`) under read-only authority.
+4. **publish** (`environment: release`, gated on a `v*` release tag) uses per-side authfiles, promotes the exact digest to immutable `sha-<revision>` and `<version>` tags with conflict/absence classification, moves the governed `latest` alias only after the immutable tags are verified, verifies registry readback, emits a registry-pushed promotion attestation, creates/verifies the GitHub Release bound to source revision + image digest + notes digest, and uploads promotion evidence. It never checks out repository code or executes candidate bytes.
 
-The exact default-branch-tip requirement prevents an older successful run from being promoted after `main` advances.
+### Identity layers (do not conflate)
+
+| Layer | Value for 2.1.0 (`5af33e3`) |
+|---|---|
+| CI archive digest (`kontomierz-mcp-image.tar.gz`) | `sha256:ea20b7b7…` |
+| OCI image manifest digest (index entry) | `sha256:28d5f573…` |
+| OCI image config blob digest (CI `IMAGE_METADATA.image_id`) | `sha256:542ed888…` |
+| Wheel digest | `sha256:a1be69ae…` |
+| Registry manifest digest after promotion | equals the OCI manifest digest preserved by `--preserve-digests` |
+
+`docker load` on Docker 29 re-encodes the config (observed image ID equals the OCI manifest digest on both independent hosts); the published identity is the registry manifest digest of the exact archive, not the local load ID.
+
+### Policy amendment scope (operator-authorized, 2026-12-30)
+
+The previous Kontomierz release policy required a `release` environment with required reviewers + self-review prevention and `protected_branches: true`, plus a non-GHCR quarantine registry. Provider state showed `main` unprotected (no rulesets), no `release` environment, and no external quarantine registry/credentials available; the workflow therefore failed closed before any transfer. The operator explicitly requested recovery of the publication blockers and reuse of the fleet-proven `local-home-devices-mcp` mechanism. The adopted equivalent trust boundaries are:
+
+- environments `quarantine` and `release` exist with a GitHub `branch_policy` protection rule restricted by explicit custom deployment-branch policies to `main` and `v*` tags;
+- the release gate is the immutable `v*` tag bound to the pyproject version + `main` ancestry + stale-tag refusal (the same gate proven by the fleet reference);
+- quarantine identity is the distinct `ghcr.io/<owner>/kontomierz-mcp-quarantine` namespace; the transfer uses only the short-lived job-scoped `GITHUB_TOKEN` (no broad PAT is introduced); optional secrets `MCP_QUARANTINE_READ_USERNAME`/`MCP_QUARANTINE_READ_TOKEN` restore fully separate per-side read credentials when an operator provisions a fine-grained read-only PAT, without workflow change.
+
+No existing immutable release may be replaced with different content: `sha-*` and `<version>` refs are created only when absent, and any conflicting existing digest fails closed.
 
 ## Administrator handoff
 
 Before provider-backed acceptance can move beyond `provider-preflight-blocked`, administrators must make the required provider state observable and acceptable:
 
-- protect the default branch `main` with the intended required checks and merge policy;
-- create/configure the literal `release` environment expected by the workflow, including reviewer/deployment rules and self-review prevention where required;
-- configure `QUARANTINE_REGISTRY` and `QUARANTINE_REPOSITORY` plus `QUARANTINE_USERNAME`/`QUARANTINE_TOKEN`;
-- ensure the quarantine registry is not the production GHCR target;
-- provide provider-verifiable evidence that quarantine credentials cannot mutate the production package;
+- protect the default branch `main` with the intended required checks and merge policy (still open; `main` is currently unprotected);
+- the `quarantine` and `release` environments are provisioned with `branch_policy` deployment rules limited to `main` and `v*` tags, and repository variables `MCP_QUARANTINE_REGISTRY=ghcr.io`, `MCP_QUARANTINE_REPOSITORY=paulomac1000/kontomierz-mcp-quarantine`;
+- optional: provision fine-grained read-only quarantine credentials (`MCP_QUARANTINE_READ_USERNAME`/`MCP_QUARANTINE_READ_TOKEN`) to restore per-side credential isolation;
+- execute the protected publication from an exact integrated-main CI artifact (see the release handoff);
+- provide provider-verifiable evidence that the quarantine package cannot mutate the production package (the quarantine `sha-*` manifest and production `sha-*` manifest are distinct immutable digests; the production write is environment-gated);
 - launch `paulomac1000/ai-skills/.github/workflows/consumer-acceptance-dispatch.yml` from the intended protected authority revision for the exact repository revision being evaluated;
 - obtain independent review and provider-backed build provenance bound to that same immutable source/artifact identity.
 

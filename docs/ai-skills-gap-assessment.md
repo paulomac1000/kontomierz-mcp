@@ -43,7 +43,8 @@ A fresh provider check after the 2.0.0 merge still reports `main` as unprotected
 - Exact-artifact CI installs and tests the built wheel outside the source tree, exercises official MCP clients over stdio and authenticated Streamable HTTP, and builds the non-root revision-bound image from verified inputs.
 - The MCP public-contract snapshot is captured from the same exact installed wheel that is tested, smoke-tested, bundled, and released.
 - Structural standards CI validates the repository trust lock against the immutable authority checkout before executing governed validation tools.
-- Release privilege is structurally separated into read-only artifact verification, unprivileged quarantine, and protected production promotion that does not execute repository content.
+- Release privilege is structurally separated into read-only artifact verification, unprivileged verified-data quarantine transfer (`skopeo --preserve-digests`, no candidate execution), read-only quarantine verification, and protected tag-gated production promotion that does not execute repository content.
+- Publication is explicit and tag-gated (`v*` tag push or `workflow_dispatch` of a main-reachable tag/SHA) and uses the fleet-proven `local-home-devices-mcp` mechanism, including the `ghcr.io/<owner>/kontomierz-mcp-quarantine` `*-quarantine` namespace with a short-lived job-scoped `GITHUB_TOKEN` (no broad PAT).
 
 ## Remaining external or intentionally unclaimed evidence
 
@@ -51,7 +52,7 @@ A fresh provider check after the 2.0.0 merge still reports `main` as unprotected
 - The required `release` environment and its reviewer/deployment protections must exist and pass the authority-owned provider preflight; repository source cannot prove those settings by itself.
 - The authority repository must run its protected acceptance dispatcher for the exact repository revision under evaluation.
 - Independent review must be bound to that exact immutable revision rather than inferred from repository-owned CI or historical PR comments.
-- Administrators must provide an isolated quarantine registry and provider-verifiable evidence that its credential cannot mutate the production package.
+- Provider-verifiable evidence that the quarantine package cannot mutate the production package (distinct immutable manifest digests; environment-gated production write); optional fine-grained read-only quarantine PAT (`MCP_QUARANTINE_READ_*`) restores per-side credential isolation.
 - Provider-verifiable provenance for the original build remains separate from repository-owned checksum and promotion attestations.
 - Historical 1.x public-contract evidence is incomplete because no authoritative immutable 1.0.1 release wheel is available for exact comparison.
 - Real Kontomierz evidence still does not prove `client_assigned_id` uniqueness/replay semantics, post-send interrupted-create reconciliation, real 429/`Retry-After`, wallet create response-body behavior, populated transaction pagination termination, or budget-copy semantics.
