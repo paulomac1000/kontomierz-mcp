@@ -64,6 +64,11 @@ observations:
     evidence:
       - tests/external/test_real_kontomierz_contract.py::test_real_read_contract_shapes
   - operation: create_budget
+    mutation_outcome:
+      completion: confirmed-success
+      identity: unavailable
+      representation: unavailable
+      reconciliation_required: true
     method: POST
     endpoint: budgets.json
     request_encoding: form
@@ -77,6 +82,11 @@ observations:
     evidence:
       - tests/external/test_real_kontomierz_contract.py::test_real_budget_write_round_trip
   - operation: delete_budget
+    mutation_outcome:
+      completion: confirmed-success
+      identity: not-applicable
+      representation: not-applicable
+      reconciliation_required: false
     method: DELETE
     endpoint: "budgets/{id}.json"
     request_encoding: none
@@ -118,6 +128,11 @@ observations:
     evidence:
       - tests/external/test_real_kontomierz_contract.py::test_real_read_contract_shapes
   - operation: create_schedule
+    mutation_outcome:
+      completion: confirmed-success
+      identity: unavailable
+      representation: unavailable
+      reconciliation_required: true
     method: POST
     endpoint: schedules.json
     request_encoding: form
@@ -140,6 +155,11 @@ observations:
       - tests/external/test_real_kontomierz_contract.py::test_real_iso_dates_are_rejected_and_dd_mm_accepted
       - tests/external/test_real_kontomierz_contract.py::test_real_form_encoding_is_required_for_writes
   - operation: update_schedule
+    mutation_outcome:
+      completion: confirmed-success
+      identity: not-applicable
+      representation: not-applicable
+      reconciliation_required: false
     method: PUT
     endpoint: "schedules/{id}.json"
     request_encoding: form
@@ -152,6 +172,11 @@ observations:
     evidence:
       - tests/external/test_real_kontomierz_contract.py::test_real_schedule_write_round_trip
   - operation: delete_schedule
+    mutation_outcome:
+      completion: confirmed-success
+      identity: not-applicable
+      representation: not-applicable
+      reconciliation_required: false
     method: DELETE
     endpoint: "schedules/{id}.json"
     request_encoding: none
@@ -165,6 +190,11 @@ observations:
     evidence:
       - docs/upstream-api.md#verified-endpoints
   - operation: mark_schedule_paid
+    mutation_outcome:
+      completion: confirmed-success
+      identity: not-applicable
+      representation: not-applicable
+      reconciliation_required: false
     method: PUT
     endpoint: "schedules/{id}/mark_as_payed/{date}.json"
     request_encoding: form
@@ -177,6 +207,11 @@ observations:
     evidence:
       - tests/external/test_real_kontomierz_contract.py::test_real_schedule_write_round_trip
   - operation: mark_schedule_unpaid
+    mutation_outcome:
+      completion: confirmed-success
+      identity: not-applicable
+      representation: not-applicable
+      reconciliation_required: false
     method: PUT
     endpoint: "schedules/{id}/mark_as_unpayed/{date}.json"
     request_encoding: form
@@ -201,6 +236,11 @@ observations:
     evidence:
       - tests/external/test_real_kontomierz_contract.py::test_real_pagination_evidence
   - operation: create_transaction
+    mutation_outcome:
+      completion: confirmed-success
+      identity: known
+      representation: available
+      reconciliation_required: false
     method: POST
     endpoint: money_transactions.json
     request_encoding: form
@@ -217,6 +257,11 @@ observations:
     evidence:
       - tests/external/test_real_kontomierz_contract.py::test_real_transaction_write_round_trip
   - operation: delete_transaction
+    mutation_outcome:
+      completion: confirmed-success
+      identity: not-applicable
+      representation: not-applicable
+      reconciliation_required: false
     method: DELETE
     endpoint: "money_transactions/{id}.json"
     request_encoding: none

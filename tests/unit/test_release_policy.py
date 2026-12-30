@@ -123,3 +123,15 @@ def test_exact_artifact_build_binds_image_to_full_source_revision() -> None:
     assert "COPY --from=verified-artifacts /tmp/dist/ /tmp/dist/" in dockerfile
     assert "org.opencontainers.image.revision=$EXPECTED_SOURCE_REVISION" in dockerfile
     assert "trusted-executable-sources.lock.yaml" in ci
+
+
+def test_exact_artifact_runs_canonical_probe_with_pinned_client_before_contract_capture() -> None:
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "mcp_exact_candidate_probe.py" in ci
+    assert "--canonical-probe" in ci
+    assert "--canonical-probe-python .probe-venv/bin/python" in ci
+    assert "locks/runtime-linux-x64-py312.lock" in ci
+    assert "importlib.metadata.version('mcp') == '2.0.0'" in ci
+    probe = (ROOT / "scripts/mcp_contract_probe.py").read_text(encoding="utf-8")
+    assert "_run_canonical_exact_candidate_probe(args)" in probe
+    assert probe.index("_run_canonical_exact_candidate_probe(args)") < probe.index("await _capture(args)")

@@ -13,7 +13,7 @@ verification: Compare the exact repository revision with the repository-side aut
 
 The 2.0.0 migration has been merged to `main`. Repository-owned runtime, schema, security, packaging, exact-artifact, and structural standards gates are part of the merged implementation.
 
-Technical alignment targets the immutable `ai-skills` revision declared in `trusted-executable-sources.lock.yaml` and the `mcp-server-architect` 1.3.0 contract. The lock is the repository-side executable-provenance declaration used by structural CI: it identifies the exact authority checkout and verifier bytes that repository-owned CI is expected to execute.
+Technical alignment targets the immutable `ai-skills` revision declared in `trusted-executable-sources.lock.yaml` and the `mcp-server-architect` 3.38.1 contract (authority `6fe7e6d9`, which includes the 4e13b0fa standard and the upstream probe contract fix #232/#233). The lock is the repository-side executable-provenance declaration used by structural CI: it identifies the exact authority checkout and verifier bytes that repository-owned CI is expected to execute.
 
 Merge status does **not** imply formal L2+ or `adopted` status. A repository can modify its own lock, workflows, tests, and evidence, so provider-backed acceptance must remain anchored outside the repository being evaluated.
 
@@ -49,7 +49,7 @@ A fresh provider check after the 2.0.0 merge still reports `main` as unprotected
 ## Remaining external or intentionally unclaimed evidence
 
 - `main` must be protected by observable provider policy with the intended required checks and merge restrictions before provider-backed acceptance can pass.
-- The required `release` environment and its reviewer/deployment protections must exist and pass the authority-owned provider preflight; repository source cannot prove those settings by itself.
+- The `quarantine` and `release` environments exist with branch-policy deployment rules limited to `main` and the `v*` tag; they must still pass the authority-owned provider preflight, and `main` branch protection remains unimplemented.
 - The authority repository must run its protected acceptance dispatcher for the exact repository revision under evaluation.
 - Independent review must be bound to that exact immutable revision rather than inferred from repository-owned CI or historical PR comments.
 - Provider-verifiable evidence that the quarantine package cannot mutate the production package (distinct immutable manifest digests; environment-gated production write); optional fine-grained read-only quarantine PAT (`MCP_QUARANTINE_READ_*`) restores per-side credential isolation.
@@ -73,28 +73,33 @@ To advance from `provider-preflight-blocked` to a formal `adopted` decision, all
 
 Until then, describe the implementation as technically aligned with the pinned standards and repository-owned gates, but do not claim formal L2+ adoption.
 
-## Authority divergence assessment (2026-12-29)
+## Authority upgrade (2026-12-30)
 
-The pinned authority is `ai-skills` `b83a3f7357efe223e4087860103e49704055025d`
-(`mcp-server-architect` 1.3.0 contract). The observed authority `main` at
-`4e13b0fa95a3511a14a991374769bca6e1b2a03a` (`mcp-server-architect` 3.38.0) has materially
-diverged. This candidate ran the 4e13b0fa inspector, planner, AGENTS/actions/consumer-trust
-auditors, and contract validators against itself:
+The authority was upgraded from the previously pinned `b83a3f73` (`mcp-server-architect` 1.3.0)
+to `ai-skills` `6fe7e6d903d482e641ca1af8289315d7882f253c` (`mcp-server-architect` 3.38.1), with
+every trusted-file digest re-verified against the immutable checkout.
 
-- the inspector and planner pass with `unknowns: []` and an exact `mcp==2.2.0` SDK claim;
-- the AGENTS/actions audits pass after making workflow shell steps statically attributable
-  (no `case`/`for`/dynamic-checkout constructs) and naming the authority step `authority`;
-- the enriched `upstream-contract.yaml` (per-mutation `mutation_outcome` completion/identity/
-  representation/reconciliation fields) and `live-backend-test-policy.yaml`
-  (`target_identity` proof, pre-clean ordering, cleanup strategies) satisfy the new schemas.
+The intermediate authority `4e13b0fa` was **not adoptable**: its canonical exact-candidate probe
+(`tools/mcp_exact_candidate_probe.py`) emitted a bare-hex `schema_snapshot_digest` while
+`exact_candidate_acceptance.validate_exact_candidate` requires the `sha256:` prefix, so no
+artifact could complete the canonical producer-to-validator path. The defect was registered
+upstream (`paulomac1000/ai-skills#232`) and fixed at the authoritative owner
+(`paulomac1000/ai-skills#233`, merged as `6fe7e6d9`), including a regression test that runs the
+real canonical producer against a real MCP stdio server and feeds the evidence through
+`machine_evidence`/`validate_exact_candidate`.
 
-The upgrade is **not adoptable for this revision**: the 4e13b0fa canonical exact-candidate
-probe (`tools/mcp_exact_candidate_probe.py`) emits a bare-hex `schema_snapshot_digest`, while
-its own validator (`exact_candidate_acceptance.py`) requires the `sha256:` prefix, so no
-artifact — including an unmodified baseline — can complete the canonical capture chain at
-that revision. The defect is undetected upstream because the acceptance test only exercises
-the validator with a prefixed fixture. Replacing the executable trust lock with a revision
-whose canonical probe rejects every candidate would break the exact-artifact gate for this
-and all future revisions, so the pinned authority is retained and this divergence is
-recorded here as the blocking upstream evidence. Re-evaluation requires an upstream release
-whose probe and validator agree.
+Repository-side adaptation for the upgrade:
+
+- `upstream-contract.yaml` records per-mutation `mutation_outcome` completion/identity/
+  representation/reconciliation fields; `live-backend-test-policy.yaml` records the
+  `target_identity` proof and ordered cleanup strategies;
+- the `publish.yml` and `ci.yml` workflow shell logic satisfies the stricter gate-source
+  grammar (statically attributable steps, no dynamic `cd`, no shadowed/indirect shell functions);
+- the exact-artifact contract capture runs the authority's **canonical** exact-candidate probe
+  through a pinned official-client probe environment (`mcp==2.0.0`, installed from the
+  authority's hash-locked skill lock) before emitting the contract snapshot.
+
+Qualification rerun: `capture_mcp_contract.py` at `6fe7e6d9` executed the canonical probe
+against the published `kontomierz-mcp` 2.1.0 artifact (wheel `sha256:ed475f9e…`, source revision
+`2f24d37`), validated the exact-candidate evidence, and emitted a 27-tool public-contract
+snapshot matching that source/artifact identity.
