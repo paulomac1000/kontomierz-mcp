@@ -104,6 +104,10 @@ def test_release_gate_binds_tag_to_version_and_main_ancestry() -> None:
     publish = _flatten(publish_job)
     assert "RELEASE_TAG_STALE" in publish
     assert "releases/latest" in publish
+    step_names = [str(step.get("name", "")) for step in publish_job["steps"]]
+    stale_index = step_names.index("Refuse a stale release before production promotion")
+    promote_index = step_names.index("Promote exact tested digest without checkout, load, build, or execution")
+    assert stale_index < promote_index
 
 
 def test_exact_artifact_build_binds_image_to_full_source_revision() -> None:
