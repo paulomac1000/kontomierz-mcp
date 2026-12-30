@@ -494,7 +494,7 @@ jobs:
       id-token: write
     steps:
       - name: Set up registry-to-registry promotion tooling
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to production GHCR for attestation/readback tooling
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
@@ -725,7 +725,7 @@ jobs:
           printf '%s\n' "$repository@$EXPECTED_DIGEST" > IMAGE_DIGEST
       - name: Attest promoted immutable image
         id: attest
-        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ steps.promote.outputs.subject_name }}
           subject-digest: ${{ steps.promote.outputs.digest }}
