@@ -54,7 +54,9 @@ def test_privileged_publisher_never_loads_or_executes_candidate_artifact() -> No
     assert "--dest-authfile" in publish
     assert "REF_CONFLICT" in publish
     assert "REF_UNOBSERVABLE" in publish
+    assert "docker/login-action" in publish
     assert "RELEASE_TAG_STALE" in _job_text("validate")
+    assert _workflow().get("concurrency", {}).get("group") == "publish-release"
 
 
 def test_quarantine_stage_transfers_verified_data_without_candidate_execution() -> None:
@@ -96,9 +98,12 @@ def test_release_gate_binds_tag_to_version_and_main_ancestry() -> None:
     assert 'test "$release_tag" = "v$version"' in validate
     assert "RELEASE_TAG_STALE" in validate
     assert 'test "$(git rev-parse HEAD)" = "$revision"' in validate
-    # production promotion requires a release tag
-    publish = _flatten(_workflow()["jobs"]["publish"])
-    assert "needs.validate.outputs.release_tag != ''" in publish
+    # production promotion requires a release tag (job-level condition)
+    publish_job = _workflow()["jobs"]["publish"]
+    assert "needs.validate.outputs.release_tag != ''" in str(publish_job.get("if", ""))
+    publish = _flatten(publish_job)
+    assert "RELEASE_TAG_STALE" in publish
+    assert "releases/latest" in publish
 
 
 def test_exact_artifact_build_binds_image_to_full_source_revision() -> None:

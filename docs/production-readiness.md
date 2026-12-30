@@ -131,7 +131,9 @@ Publication is explicit and tag-gated: pushing a `v*` tag (or dispatching `relea
 
 ### Identity layers (do not conflate)
 
-| Layer | Value for 2.1.0 (`5af33e3`) |
+Pre-release evidence for the `5af33e3` candidate bundle (the `v2.1.0` tag targets the integrated main tip, which carries this release-tooling change; record the published release digests after publication):
+
+| Layer | Value for the `5af33e3` candidate |
 |---|---|
 | CI archive digest (`kontomierz-mcp-image.tar.gz`) | `sha256:ea20b7b7…` |
 | OCI image manifest digest (index entry) | `sha256:28d5f573…` |
@@ -159,7 +161,7 @@ Before provider-backed acceptance can move beyond `provider-preflight-blocked`, 
 - the `quarantine` and `release` environments are provisioned with `branch_policy` deployment rules limited to `main` and `v*` tags, and repository variables `MCP_QUARANTINE_REGISTRY=ghcr.io`, `MCP_QUARANTINE_REPOSITORY=paulomac1000/kontomierz-mcp-quarantine`;
 - optional: provision fine-grained read-only quarantine credentials (`MCP_QUARANTINE_READ_USERNAME`/`MCP_QUARANTINE_READ_TOKEN`) to restore per-side credential isolation;
 - execute the protected publication from an exact integrated-main CI artifact (see the release handoff);
-- provide provider-verifiable evidence that the quarantine package cannot mutate the production package (the quarantine `sha-*` manifest and production `sha-*` manifest are distinct immutable digests; the production write is environment-gated);
+- provide provider-verifiable evidence that the quarantine package cannot mutate the production package: production writes are gated by the `release` environment and branch policy, and promotion preserves the exact manifest digest (production `sha-<revision>` digest equals the verified quarantined digest — equality proves no substitution; distinct package identities plus environment gating prove separate write authority);
 - launch `paulomac1000/ai-skills/.github/workflows/consumer-acceptance-dispatch.yml` from the intended protected authority revision for the exact repository revision being evaluated;
 - obtain independent review and provider-backed build provenance bound to that same immutable source/artifact identity.
 
