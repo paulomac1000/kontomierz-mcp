@@ -6,6 +6,9 @@ import argparse
 import asyncio
 import json
 import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -141,13 +144,63 @@ async def _capture(args: argparse.Namespace) -> dict[str, Any]:
         }
 
 
+def _run_canonical_exact_candidate_probe(args: argparse.Namespace) -> None:
+    """Run the authority's canonical exact-candidate probe before snapshotting.
+
+    The canonical probe owns the exact-candidate session evidence; the local
+    contract snapshot is a separate observation. The probe launches the server
+    in a temporary working directory carrying only the mock-data flag so the
+    deterministic synthetic backend is used without a real account.
+    """
+    assert args.canonical_probe is not None and args.canonical_probe_python is not None
+    probe_python = str(args.canonical_probe_python)
+    with tempfile.TemporaryDirectory(prefix="kontomierz-exact-candidate-") as temporary:
+        Path(temporary, ".env").write_text("KONTOMIERZ_MOCK_DATA=1\n", encoding="utf-8")
+        completed = subprocess.run(  # noqa: S603 - fixed operator-supplied probe argv, no shell
+            [
+                probe_python,
+                str(args.canonical_probe),
+                "--source-sha",
+                args.source_revision,
+                "--runtime-source-sha",
+                args.source_revision,
+                "--artifact-digest",
+                args.artifact_digest,
+                "--working-directory",
+                temporary,
+                "--",
+                str(args.executable.resolve()),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=args.canonical_probe_timeout,
+        )
+    if completed.returncode != 0:
+        sys.stderr.write(completed.stderr)
+        raise SystemExit(f"canonical exact-candidate probe failed with exit code {completed.returncode}")
+    evidence = json.loads(completed.stdout)
+    if evidence.get("schema_snapshot_digest", "").find("sha256:") != 0:
+        raise SystemExit("canonical exact-candidate evidence has no sha256-prefixed schema digest")
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--executable", type=Path, required=True)
     parser.add_argument("--source-revision", required=True)
     parser.add_argument("--artifact-identity", required=True)
     parser.add_argument("--artifact-digest", required=True)
+    parser.add_argument("--canonical-probe", type=Path, default=None)
+    parser.add_argument("--canonical-probe-python", type=Path, default=None)
+    parser.add_argument("--canonical-probe-timeout", type=int, default=120)
     args = parser.parse_args()
+    if (args.canonical_probe is None) != (args.canonical_probe_python is None):
+        parser.error("--canonical-probe and --canonical-probe-python must be supplied together")
+    if args.canonical_probe is not None:
+        if not args.canonical_probe.is_file():
+            parser.error("--canonical-probe must identify the authority probe module")
+        if not args.canonical_probe_python.is_file():
+            parser.error("--canonical-probe-python must identify the pinned client interpreter")
     if not args.executable.is_file():
         parser.error("--executable must identify the installed MCP server executable")
     if len(args.source_revision) != 40 or any(
@@ -161,6 +214,8 @@ async def main() -> None:
         or any(character not in "0123456789abcdef" for character in digest)
     ):
         parser.error("--artifact-digest must be sha256:<64 lowercase hex>")
+    if args.canonical_probe is not None:
+        _run_canonical_exact_candidate_probe(args)
     print(json.dumps(await _capture(args), ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
 

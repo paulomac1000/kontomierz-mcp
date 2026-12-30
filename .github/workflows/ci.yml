@@ -17,6 +17,9 @@ concurrency:
 
 env:
   CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  # The trusted lock validator imports modules from the authority checkout; never
+  # write bytecode caches into that checkout before its pristine-state check.
+  PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
   quality:
@@ -415,6 +418,13 @@ jobs:
           test "$REVISION" = "$SOURCE_SHA"
           docker run --rm --entrypoint python "kontomierz-mcp:${SOURCE_SHA}" -c \
             "import os, kontomierz_mcp; assert os.geteuid() != 0; print(kontomierz_mcp.__version__)"
+      - name: Materialize pinned official-client canonical probe environment
+        run: |
+          set -euo pipefail
+          python -m venv .probe-venv
+          .probe-venv/bin/python -m pip install --quiet --only-binary=:all: --require-hashes \
+            -r "$RUNNER_TEMP/artifact-ai-skills/skills/mcp-server-architect/locks/runtime-linux-x64-py312.lock"
+          .probe-venv/bin/python -c "import importlib.metadata; assert importlib.metadata.version('mcp') == '2.0.0'"
       - name: Capture public contract from exact release wheel
         run: |
           set -euo pipefail
@@ -431,7 +441,9 @@ jobs:
             --executable .artifact-venv/bin/kontomierz-mcp \
             --source-revision "$SOURCE_SHA" \
             --artifact-identity "$WHEEL_NAME" \
-            --artifact-digest "$WHEEL_DIGEST"
+            --artifact-digest "$WHEEL_DIGEST" \
+            --canonical-probe "$RUNNER_TEMP/artifact-ai-skills/skills/mcp-server-architect/tools/mcp_exact_candidate_probe.py" \
+            --canonical-probe-python .probe-venv/bin/python
           python -m json.tool dist/MCP_PUBLIC_CONTRACT.json >/dev/null
       - name: Close release artifact set
         run: |

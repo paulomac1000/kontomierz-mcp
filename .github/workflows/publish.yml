@@ -265,7 +265,22 @@ jobs:
           set -euo pipefail
           archive="${RUNNER_TEMP}/candidate/kontomierz-mcp-image.tar.gz"
           test -f "$archive"
-          (cd "${RUNNER_TEMP}/candidate" && sha256sum --check RELEASE_SHA256SUMS >/dev/null)
+          python3 - "${RUNNER_TEMP}/candidate" <<'PYV'
+          import hashlib
+          import sys
+          from pathlib import Path
+
+          candidate = Path(sys.argv[1])
+          for line in (candidate / "RELEASE_SHA256SUMS").read_text(encoding="utf-8").splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              expected, name = line.split(None, 1)
+              relative = name.strip().removeprefix("./")
+              actual = hashlib.sha256((candidate / relative).read_bytes()).hexdigest()
+              if actual != expected:
+                  raise SystemExit(f"RELEASE_SHA256SUMS mismatch for {relative}")
+          PYV
           observed="$(sha256sum "$archive" | awk '{print $1}')"
           test "sha256:${observed}" = "$CONTENT_DIGEST"
           test "$(cat "${RUNNER_TEMP}/candidate/SOURCE_REVISION")" = "$REVISION"
@@ -664,9 +679,42 @@ jobs:
             rm -f "$err"
             return 2
           }
-          publish_immutable() {
-            local ref="$1"
-            local current
+          # Immutable sha-<revision> identity: an existing ref may never point
+          # at a different digest; the same digest is an idempotent no-op.
+          ref="$repository:sha-$REVISION"
+          if current="$(remote_digest "$ref")"; then
+            test "$current" = "$EXPECTED_DIGEST" || {
+              echo "REF_CONFLICT: $ref already points at $current, expected $EXPECTED_DIGEST" >&2
+              exit 1
+            }
+            echo "idempotent: $ref already at the expected digest"
+          else
+            immutable_rc=$?
+            if [ "$immutable_rc" -ne 1 ]; then
+              echo "REF_UNOBSERVABLE: cannot determine the state of $ref; refusing to write" >&2
+              exit 1
+            fi
+            skopeo copy --all --preserve-digests \
+              --src-authfile "$QUARANTINE_AUTHFILE" \
+              --dest-authfile "$PRODUCTION_AUTHFILE" \
+              "docker://$source_ref" "docker://$ref"
+            if current="$(remote_digest "$ref")"; then
+              test "$current" = "$EXPECTED_DIGEST"
+            else
+              echo "REF_UNVERIFIED: post-write inspection of $ref failed" >&2
+              exit 1
+            fi
+          fi
+          if ! verified_digest="$(remote_digest "$repository:sha-$REVISION")"; then
+            echo "REF_UNOBSERVABLE: cannot re-resolve the immutable reference" >&2
+            exit 1
+          fi
+          test "$verified_digest" = "$EXPECTED_DIGEST"
+          verified_source="$repository@$verified_digest"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            # Immutable <version> identity (inlined): an existing ref may never
+            # point at a different digest; the same digest is an idempotent no-op.
+            ref="$repository:$VERSION"
             if current="$(remote_digest "$ref")"; then
               test "$current" = "$EXPECTED_DIGEST" || {
                 echo "REF_CONFLICT: $ref already points at $current, expected $EXPECTED_DIGEST" >&2
@@ -674,8 +722,8 @@ jobs:
               }
               echo "idempotent: $ref already at the expected digest"
             else
-              local rc=$?
-              if [ "$rc" -ne 1 ]; then
+              version_rc=$?
+              if [ "$version_rc" -ne 1 ]; then
                 echo "REF_UNOBSERVABLE: cannot determine the state of $ref; refusing to write" >&2
                 exit 1
               fi
@@ -690,19 +738,6 @@ jobs:
                 exit 1
               fi
             fi
-          }
-
-          # Immutable sha-<revision> identity: an existing ref may never point
-          # at a different digest; the same digest is an idempotent no-op.
-          publish_immutable "$repository:sha-$REVISION"
-          if ! verified_digest="$(remote_digest "$repository:sha-$REVISION")"; then
-            echo "REF_UNOBSERVABLE: cannot re-resolve the immutable reference" >&2
-            exit 1
-          fi
-          test "$verified_digest" = "$EXPECTED_DIGEST"
-          verified_source="$repository@$verified_digest"
-          if [[ -n "$RELEASE_TAG" ]]; then
-            publish_immutable "$repository:$VERSION"
             if ! version_digest="$(remote_digest "$repository:$VERSION")"; then
               echo "REF_UNOBSERVABLE: cannot re-resolve the version reference" >&2
               exit 1
