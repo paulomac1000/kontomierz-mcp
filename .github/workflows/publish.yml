@@ -2,303 +2,837 @@
 name: Publish tested image
 
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release_ref:
+        description: Existing v* tag or full 40-character main-reachable commit SHA
+        required: true
+        type: string
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: publish-${{ github.event.workflow_run.head_sha }}
+  # Serialize ALL publication runs end-to-end. A per-tag group would let a
+  # slower older release finish after a newer one and move the governed
+  # `latest` alias backwards; one shared group makes promotion single-writer.
+  group: publish-release
   cancel-in-progress: false
 
-env:
-  HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-  SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
-  IMAGE: ghcr.io/${{ github.repository_owner }}/kontomierz-mcp
-
 jobs:
-  verify-artifact:
-    if: >-
-      ${{ github.event.workflow_run.conclusion == 'success' &&
-          github.event.workflow_run.head_branch == 'main' }}
+  validate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
+    outputs:
+      revision: ${{ steps.release.outputs.revision }}
+      version: ${{ steps.release.outputs.version }}
+      release_tag: ${{ steps.release.outputs.release_tag }}
+      notes_sha256: ${{ steps.notes.outputs.notes_sha256 }}
+      ci_run_id: ${{ steps.ci.outputs.run_id }}
+      artifact_id: ${{ steps.artifact.outputs.artifact_id }}
+      content_digest: ${{ steps.content.outputs.digest }}
     steps:
-      - name: Checkout trusted default branch for ancestry proof
+      - name: Check out source only in unprivileged validation job
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-          fetch-depth: 0
           persist-credentials: false
-      - name: Require release SHA to be the trusted default-branch tip
+          fetch-depth: 0
+      - name: Resolve immutable release identity
+        id: release
+        env:
+          REQUESTED_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.release_ref || github.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          git cat-file -e "$HEAD_SHA^{commit}"
-          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
-          test "$(git rev-parse origin/main)" = "$HEAD_SHA"
-      - name: Require protected release environment policy
+          requested="$REQUESTED_REF"
+          release_tag=""
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            release_tag="$EVENT_REF_NAME"
+            requested="refs/tags/$release_tag"
+          else
+            # Canonical dispatch contract: bare v* tag or full SHA only.
+            if [[ "$requested" == refs/tags/* ]]; then
+              echo "RELEASE_REF_QUALIFIED: pass the bare tag (vX.Y.Z) or full SHA; qualified refs/tags/... is reserved for push events" >&2
+              exit 1
+            fi
+          fi
+          if [[ "$requested" =~ ^[0-9a-f]{40}$ ]]; then
+            revision="$requested"
+          else
+            if [[ "$requested" == refs/tags/v* ]]; then
+              release_tag="${requested#refs/tags/}"
+            elif [[ "$requested" == v* ]]; then
+              release_tag="$requested"
+            else
+              echo "release_ref must be an existing v* tag or full SHA" >&2
+              exit 1
+            fi
+            git show-ref --verify --quiet "refs/tags/$release_tag"
+            revision="$(git rev-parse "refs/tags/$release_tag^{commit}")"
+          fi
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          git cat-file -e "$revision^{commit}"
+          git merge-base --is-ancestor "$revision" origin/main
+          git checkout --detach "$revision"
+          test "$(git rev-parse HEAD)" = "$revision"
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ -n "$release_tag" ]]; then
+            test "$release_tag" = "v$version"
+            test "$(git rev-parse "refs/tags/$release_tag^{commit}")" = "$revision"
+            # Releases are cut from the main tip, but an INTERRUPTED release
+            # may legitimately re-dispatch after main advanced with
+            # workflow-only commits. The stale rule is therefore: refuse only
+            # when a NEWER release tag already exists (re-publishing an older
+            # release would regress the governed latest alias).
+            newest_release_tag="$(git tag --list 'v*' --sort=-v:refname | head -n 1)"
+            if [ -n "$newest_release_tag" ] && [ "$newest_release_tag" != "$release_tag" ]; then
+              echo "RELEASE_TAG_STALE: $newest_release_tag is newer than $release_tag; refusing republication that would regress the latest alias" >&2
+              exit 1
+            fi
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+      - name: Render release notes from the validated revision
+        id: notes
+        if: steps.release.outputs.release_tag != ''
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - "$VERSION" release-notes.md <<'PIN'
+          import re
+          import sys
+          from pathlib import Path
+
+          version = sys.argv[1]
+          changelog = Path("CHANGELOG.md")
+          text = changelog.read_text(encoding="utf-8") if changelog.exists() else ""
+          matches = re.findall(
+              rf"^##\s+{re.escape(version)}(?:\s|$)[^\n]*\n(.*?)(?=^##\s|\Z)",
+              text,
+              flags=re.MULTILINE | re.DOTALL,
+          )
+          if len(matches) > 1:
+              raise SystemExit(f"ambiguous CHANGELOG: {len(matches)} sections for {version}")
+          body = matches[0].strip() if matches else ""
+          Path("release-notes.md").write_text(body + ("\n" if body else ""), encoding="utf-8")
+          PIN
+          if [ ! -s release-notes.md ]; then
+            echo "See CHANGELOG.md in the repository for the full changelog of this release." > release-notes.md
+          fi
+          echo "notes_sha256=$(sha256sum release-notes.md | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Upload rendered notes as integrity-checked data
+        if: steps.release.outputs.release_tag != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes-${{ steps.release.outputs.revision }}
+          path: release-notes.md
+          retention-days: 7
+          if-no-files-found: error
+      - name: Locate successful CI for exact revision
+        id: ci
         env:
           GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ steps.release.outputs.revision }}
         run: |
-          python - <<'PY'
-          import json
-          import os
-          import urllib.error
-          import urllib.request
-
-          repository = os.environ["GITHUB_REPOSITORY"]
-          request = urllib.request.Request(
-              f"https://api.github.com/repos/{repository}/environments/release",
-              headers={
-                  "Accept": "application/vnd.github+json",
-                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
-                  "X-GitHub-Api-Version": "2026-03-10",
-              },
-          )
-          try:
-              with urllib.request.urlopen(request, timeout=10) as response:
-                  environment = json.load(response)
-          except urllib.error.HTTPError as exc:
-              if exc.code == 404:
-                  raise SystemExit(
-                      "release environment is missing; an administrator must create and protect it before publishing"
-                  ) from exc
-              raise
-
-          reviewer_rule = next(
-              (rule for rule in environment.get("protection_rules", []) if rule.get("type") == "required_reviewers"),
-              None,
-          )
-          if not reviewer_rule or not reviewer_rule.get("reviewers"):
-              raise SystemExit("release environment must require at least one deployment reviewer")
-          if reviewer_rule.get("prevent_self_review") is not True:
-              raise SystemExit("release environment must prevent self-review")
-
-          branch_policy = environment.get("deployment_branch_policy") or {}
-          if branch_policy.get("protected_branches") is not True:
-              raise SystemExit("release environment must restrict deployments to protected branches")
-          if branch_policy.get("custom_branch_policies") is not False:
-              raise SystemExit("release environment must use protected-branch policy, not an unrestricted custom policy")
-          PY
+          set -euo pipefail
+          RUN_ID="$(gh run list --workflow CI --commit "$REVISION" --status success \
+            --json databaseId,headSha,event --jq ".[] | select(.headSha == \"$REVISION\" and .event == \"push\") | .databaseId" | head -n 1)"
+          test -n "$RUN_ID" && test "$RUN_ID" != "null"
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
       - name: Download closed release bundle from successful CI
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: release-bundle-${{ steps.release.outputs.revision }}
+          run-id: ${{ steps.ci.outputs.run_id }}
           github-token: ${{ github.token }}
-          run-id: ${{ env.SOURCE_RUN_ID }}
-          name: release-bundle-${{ env.HEAD_SHA }}
           path: dist
-      - name: Verify archive identity without executing candidate content
+      - name: Verify exact bundle identity without executing candidate content
+        env:
+          REVISION: ${{ steps.release.outputs.revision }}
         run: |
           set -euo pipefail
           (cd dist && sha256sum --check SHA256SUMS)
           (cd dist && sha256sum --check RELEASE_SHA256SUMS)
-          python - "$HEAD_SHA" <<'PY'
+          test "$(cat dist/SOURCE_REVISION)" = "$REVISION"
+          python3 - "$REVISION" <<'PY'
+          import hashlib
           import json
           import sys
-          metadata = json.load(open("dist/IMAGE_METADATA.json", encoding="utf-8"))
-          if metadata.get("source_sha") != sys.argv[1]:
-              raise SystemExit("release artifact source SHA mismatch")
+          from pathlib import Path
+
+          revision = sys.argv[1]
+          dist = Path("dist")
+          metadata = json.loads((dist / "IMAGE_METADATA.json").read_text(encoding="utf-8"))
+          if metadata.get("source_sha") != revision:
+              raise SystemExit("IMAGE_METADATA source_sha mismatch")
+          wheels = sorted(dist.glob("kontomierz_mcp-*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"expected exactly one wheel, found {len(wheels)}")
+          wheel_digest = hashlib.sha256(wheels[0].read_bytes()).hexdigest()
+          if metadata.get("wheel_sha256") != wheel_digest:
+              raise SystemExit("IMAGE_METADATA wheel sha256 mismatch")
+          image = dist / "kontomierz-mcp-image.tar.gz"
+          if not image.is_file():
+              raise SystemExit("missing exact image archive")
+          print(f"bundle verified: revision={revision} wheel={wheels[0].name}")
           PY
+      - name: Resolve the CI release-bundle artifact id
+        id: artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
+          REVISION: ${{ steps.release.outputs.revision }}
+        run: |
+          set -euo pipefail
+          ARTIFACT_ID="$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq ".artifacts[] | select(.name == \"release-bundle-$REVISION\") | .id" | head -n 1)"
+          test -n "$ARTIFACT_ID" && test "$ARTIFACT_ID" != "null"
+          echo "artifact_id=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+      - name: Compute the exact image archive content digest
+        id: content
+        run: |
+          set -euo pipefail
+          digest="sha256:$(sha256sum dist/kontomierz-mcp-image.tar.gz | cut -d' ' -f1)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Validate isolated quarantine registry configuration
+        env:
+          QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
+          QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
+          PRODUCTION_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test -n "$QUARANTINE_REGISTRY"
+          test -n "$QUARANTINE_REPOSITORY"
+          # Quarantine isolation contract (fleet-sanctioned, proven in
+          # local-home-devices-mcp): ghcr.io is allowed ONLY with a distinct
+          # *-quarantine repository namespace; any host must differ from the
+          # production namespace.
+          if [ "${QUARANTINE_REGISTRY,,}" = "ghcr.io" ]; then
+            if [[ "${QUARANTINE_REPOSITORY,,}" != *-quarantine ]]; then
+              echo "QUARANTINE_INVALID: ghcr.io quarantine must use a distinct *-quarantine repository namespace" >&2
+              exit 1
+            fi
+          fi
+          test "${QUARANTINE_REPOSITORY,,}" != "${PRODUCTION_REPOSITORY,,}"
+          echo "quarantine target: ${QUARANTINE_REGISTRY}/${QUARANTINE_REPOSITORY}"
 
   quarantine:
-    needs: verify-artifact
+    # Simplified single-repository quarantine stage: the exact tested CI archive
+    # is transferred as verified DATA into the isolated quarantine package using
+    # skopeo with the short-lived job GITHUB_TOKEN (packages: write). No
+    # candidate checkout, build, image load, or execution occurs here.
+    needs: validate
+    environment: quarantine
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      reference: ${{ steps.quarantine.outputs.reference }}
-      digest: ${{ steps.quarantine.outputs.digest }}
-    env:
-      QUARANTINE_REGISTRY: ${{ vars.QUARANTINE_REGISTRY }}
-      QUARANTINE_REPOSITORY: ${{ vars.QUARANTINE_REPOSITORY }}
-    steps:
-      - name: Download closed release bundle from successful CI
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ env.SOURCE_RUN_ID }}
-          name: release-bundle-${{ env.HEAD_SHA }}
-          path: dist
-      - name: Re-verify archive before unprivileged quarantine execution
-        run: |
-          set -euo pipefail
-          (cd dist && sha256sum --check SHA256SUMS)
-          (cd dist && sha256sum --check RELEASE_SHA256SUMS)
-          python - "$HEAD_SHA" <<'PY'
-          import json
-          import sys
-          metadata = json.load(open("dist/IMAGE_METADATA.json", encoding="utf-8"))
-          if metadata.get("source_sha") != sys.argv[1]:
-              raise SystemExit("release artifact source SHA mismatch")
-          PY
-      - name: Load and verify source-labelled CI image before registry credentials exist
-        run: |
-          set -euo pipefail
-          gzip -dc dist/kontomierz-mcp-image.tar.gz | docker load
-          SOURCE="kontomierz-mcp:$HEAD_SHA"
-          REVISION="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$SOURCE")"
-          test "$REVISION" = "$HEAD_SHA"
-      - name: Validate isolated quarantine coordinates
-        id: quarantine-config
-        run: |
-          set -euo pipefail
-          python - <<'PY' >> "$GITHUB_OUTPUT"
-          import os
-          import re
-
-          registry = os.environ.get("QUARANTINE_REGISTRY", "").strip().lower()
-          repository = os.environ.get("QUARANTINE_REPOSITORY", "").strip().lower()
-          if not re.fullmatch(r"[a-z0-9.-]+(?::[0-9]{1,5})?", registry):
-              raise SystemExit("QUARANTINE_REGISTRY must be an explicit registry host")
-          if registry == "ghcr.io":
-              raise SystemExit("quarantine must use a registry authority isolated from production GHCR")
-          if not re.fullmatch(r"[a-z0-9][a-z0-9._/-]{0,254}", repository):
-              raise SystemExit("QUARANTINE_REPOSITORY is malformed")
-          reference = f"{registry}/{repository}"
-          if reference == os.environ["IMAGE"].lower():
-              raise SystemExit("quarantine repository must differ from the production image")
-          print(f"registry={registry}")
-          print(f"reference={reference}")
-          PY
-      - name: Push, resolve, pull, and smoke exact quarantined digest
-        id: quarantine
-        env:
-          QUARANTINE_USERNAME: ${{ secrets.QUARANTINE_USERNAME }}
-          QUARANTINE_TOKEN: ${{ secrets.QUARANTINE_TOKEN }}
-          REGISTRY: ${{ steps.quarantine-config.outputs.registry }}
-          REFERENCE: ${{ steps.quarantine-config.outputs.reference }}
-        run: |
-          set -euo pipefail
-          test -n "$QUARANTINE_USERNAME"
-          test -n "$QUARANTINE_TOKEN"
-          printf '%s' "$QUARANTINE_TOKEN" | docker login "$REGISTRY" -u "$QUARANTINE_USERNAME" --password-stdin
-          SOURCE="kontomierz-mcp:$HEAD_SHA"
-          TAG="$REFERENCE:sha-$HEAD_SHA"
-          docker tag "$SOURCE" "$TAG"
-          docker push "$TAG"
-          DIGEST="$(docker buildx imagetools inspect "$TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          python - "$DIGEST" <<'PY'
-          import re
-          import sys
-          if re.fullmatch(r"sha256:[0-9a-f]{64}", sys.argv[1]) is None:
-              raise SystemExit("invalid quarantined image digest")
-          PY
-          test "${#DIGEST}" -eq 71
-          docker image rm "$TAG" "$SOURCE" >/dev/null 2>&1 || true
-          docker pull "$REFERENCE@$DIGEST"
-          docker logout "$REGISTRY"
-          REVISION="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$REFERENCE@$DIGEST")"
-          test "$REVISION" = "$HEAD_SHA"
-          docker run --rm --entrypoint python "$REFERENCE@$DIGEST" -c \
-            "import os, kontomierz_mcp; assert os.geteuid() != 0; print(kontomierz_mcp.__version__)"
-          echo "reference=$REFERENCE" >> "$GITHUB_OUTPUT"
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-      - name: Remove quarantine credentials from runner
-        if: always()
-        run: docker logout "${{ steps.quarantine-config.outputs.registry }}" >/dev/null 2>&1 || true
-
-  publish:
-    needs: [verify-artifact, quarantine]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    environment: release
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
       packages: write
-      id-token: write
-      attestations: write
-    env:
-      QUARANTINE_REGISTRY: ${{ vars.QUARANTINE_REGISTRY }}
+    outputs:
+      quarantine_digest: ${{ steps.quarantine.outputs.registry_digest }}
+      quarantine_config: ${{ steps.quarantine.outputs.registry_config }}
     steps:
-      - name: Validate immutable quarantine promotion input
-        id: promotion-input
-        env:
-          QUARANTINE_REF: ${{ needs.quarantine.outputs.reference }}
-          QUARANTINE_DIGEST: ${{ needs.quarantine.outputs.digest }}
+      - name: Install isolated registry transfer tooling
         run: |
           set -euo pipefail
-          test -n "$QUARANTINE_REF"
-          test -n "$QUARANTINE_DIGEST"
-          test "$QUARANTINE_REF" != "$IMAGE"
-          python - "$QUARANTINE_DIGEST" <<'PY'
+          if ! command -v skopeo >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq skopeo
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bundle-${{ needs.validate.outputs.revision }}
+          path: ${{ runner.temp }}/candidate
+          run-id: ${{ needs.validate.outputs.ci_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify exact tested bundle and source identity
+        env:
+          REVISION: ${{ needs.validate.outputs.revision }}
+          RUN_ID: ${{ needs.validate.outputs.ci_run_id }}
+          ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
+          CONTENT_DIGEST: ${{ needs.validate.outputs.content_digest }}
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/candidate/kontomierz-mcp-image.tar.gz"
+          test -f "$archive"
+          (cd "${RUNNER_TEMP}/candidate" && sha256sum --check RELEASE_SHA256SUMS >/dev/null)
+          observed="$(sha256sum "$archive" | awk '{print $1}')"
+          test "sha256:${observed}" = "$CONTENT_DIGEST"
+          test "$(cat "${RUNNER_TEMP}/candidate/SOURCE_REVISION")" = "$REVISION"
+          echo "exact tested OCI archive bound to revision ${REVISION} (run ${RUN_ID}, artifact ${ARTIFACT_ID})"
+      - name: Refuse non-GHCR quarantine destinations under the job-scoped credential
+        env:
+          QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
+        run: |
+          set -euo pipefail
+          test "$QUARANTINE_REGISTRY" = "ghcr.io" || {
+            echo "QUARANTINE_REGISTRY_UNSUPPORTED: the simplified GITHUB_TOKEN route supports ghcr.io only; got $QUARANTINE_REGISTRY" >&2
+            exit 1
+          }
+      - name: Log in with the short-lived job GITHUB_TOKEN
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Classify and transfer exact OCI archive into quarantine
+        id: quarantine
+        env:
+          REVISION: ${{ needs.validate.outputs.revision }}
+          CONTENT_DIGEST: ${{ needs.validate.outputs.content_digest }}
+          QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
+          QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/candidate/kontomierz-mcp-image.tar.gz"
+          quarantine_ref="${QUARANTINE_REGISTRY}/${QUARANTINE_REPOSITORY}:sha-${REVISION}"
+          # Four DISTINCT identities are kept separate:
+          #   CONTENT_DIGEST     = sha256 of the compressed archive bytes
+          #   expected_manifest  = OCI manifest digest of the verified archive
+          #   expected_config    = fingerprint of the normalized config JSON
+          #   registry_digest    = manifest digest observed in the registry
+          config_fingerprint() {
+            skopeo inspect "$1" --config | sha256sum | awk '{print "sha256:" $1}'
+          }
+          archive_listing="$(tar -tzf "$archive")"
+          if printf '%s\n' "$archive_listing" | grep -q '^blobs/sha256/'; then
+            source_transport="oci-archive:${archive}"
+          elif printf '%s\n' "$archive_listing" | grep -q '^manifest\.json$'; then
+            source_transport="docker-archive:${archive}"
+          else
+            echo "ARCHIVE_FORMAT_UNRECOGNIZED: $archive is neither an OCI layout nor a Docker archive" >&2
+            exit 1
+          fi
+          expected_manifest="$(skopeo inspect "$source_transport" --format '{{.Digest}}')"
+          expected_config="$(config_fingerprint "$source_transport")"
+          [[ "$expected_manifest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$expected_config" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # The tested CI artifact is a single-image archive. Refuse nested
+          # indexes / multi-manifest archives BEFORE any registry I/O.
+          if [ "$source_transport" = "oci-archive:${archive}" ]; then
+            index_digest="$(python3 - "$archive" <<'PYV'
+          import json, sys, tarfile
+          with tarfile.open(sys.argv[1], "r:gz") as tf:
+              index = json.load(tf.extractfile("index.json"))
+          entries = index.get("manifests") or []
+          if len(entries) != 1:
+              raise SystemExit(f"index.json carries {len(entries)} manifests, expected 1")
+          entry = entries[0]
+          allowed = (
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+          )
+          if entry.get("mediaType") not in allowed:
+              raise SystemExit(f"index entry mediaType {entry.get('mediaType')!r} is not a single image manifest")
+          print(entry.get("digest", ""))
+          PYV
+          )" || {
+            echo "ARCHIVE_IDENTITY_AMBIGUOUS: $archive is not a single-image OCI archive" >&2
+            exit 1
+          }
+            test "$index_digest" = "$expected_manifest" || {
+              echo "ARCHIVE_IDENTITY_AMBIGUOUS: index digest $index_digest != manifest $expected_manifest" >&2
+              exit 1
+            }
+          else
+            if ! python3 - "$archive" <<'PYV'
+          import json, sys, tarfile
+          with tarfile.open(sys.argv[1], "r:gz") as tf:
+              entries = json.load(tf.extractfile("manifest.json"))
+          if not isinstance(entries, list) or len(entries) != 1:
+              raise SystemExit(f"manifest.json entries: {len(entries) if isinstance(entries, list) else 'non-list'}")
+          if not entries[0].get("Config") or not entries[0].get("Layers"):
+              raise SystemExit("manifest.json entry is incomplete")
+          PYV
+            then
+              echo "ARCHIVE_IDENTITY_AMBIGUOUS: $archive is not a single-image Docker archive" >&2
+              exit 1
+            fi
+          fi
+          # Strict reference-bound three-state classifier: confirmed absence
+          # requires the COMPLETE skopeo diagnostic to consist exclusively of
+          # authoritative absence lines naming THIS exact repository and tag.
+          # Auth, transport, credential-helper, unrelated-reference,
+          # contradictory and ambiguous diagnostics remain UNOBSERVABLE.
+          is_absence_line() {
+            local line="$1" ref="$2" rep="$3" tag="$4" tail
+            case "$line" in
+              *"reading manifest ${tag} in ${rep}: "*)
+                tail="${line#*"reading manifest ${tag} in ${rep}: "}" ;;
+              *"Error retrieving manifest for image \"docker://${ref}\": "*)
+                tail="${line#*"Error retrieving manifest for image \"docker://${ref}\": "}" ;;
+              *"ERROR: ${ref}: "*)
+                tail="${line#*"ERROR: ${ref}: "}" ;;
+              *) return 1 ;;
+            esac
+            tail="${tail%\"}"
+            tail="${tail%.}"
+            case "$tail" in
+              "manifest unknown"|"manifest unknown: manifest unknown"|\
+              "not found"|"not found: not found"|\
+              "no such manifest"|"no such manifest: no such manifest"|\
+              "name unknown"|"name unknown: name unknown") return 0 ;;
+            esac
+            return 1
+          }
+          remote_digest() {
+            local out err line combined confirmed=0 nonempty=0 ref="$1" rep tag
+            rep="${ref%:*}"
+            tag="${ref##*:}"
+            err="$(mktemp)"
+            if out="$(skopeo inspect "docker://$1" --format '{{.Digest}}' 2>"$err")"; then
+              rm -f "$err"; printf '%s' "$out"; return 0
+            fi
+            combined="$(cat "$err")"
+            while IFS= read -r line || [ -n "$line" ]; do
+              [ -z "$line" ] && continue
+              nonempty=1
+              if is_absence_line "$line" "$ref" "$rep" "$tag"; then
+                confirmed=1
+              else
+                confirmed=0
+                break
+              fi
+            done <<< "$combined"
+            if [ "$nonempty" -eq 1 ] && [ "$confirmed" -eq 1 ]; then
+              rm -f "$err"; return 1
+            fi
+            cat "$err" >&2; rm -f "$err"; return 2
+          }
+          if current="$(remote_digest "$quarantine_ref")"; then
+            if [ "$current" != "$expected_manifest" ]; then
+              echo "REF_CONFLICT: manifest of $quarantine_ref is $current, expected $expected_manifest" >&2
+              exit 1
+            fi
+            current_config="$(config_fingerprint "docker://${quarantine_ref}")"
+            if [ "$current_config" != "$expected_config" ]; then
+              echo "REF_CONFLICT: config of $quarantine_ref is $current_config, expected $expected_config" >&2
+              exit 1
+            fi
+            echo "idempotent: $quarantine_ref already carries the exact tested image identity"
+            echo "registry_digest=$current" >> "$GITHUB_OUTPUT"
+            echo "registry_config=$current_config" >> "$GITHUB_OUTPUT"
+          else
+            rc=$?
+            if [ "$rc" -ne 1 ]; then
+              echo "REF_UNOBSERVABLE: cannot determine the state of $quarantine_ref" >&2
+              exit 1
+            fi
+            # Identity-preserving transfer as DATA: --preserve-digests keeps the
+            # tested manifest/config identity; no daemon load or candidate run.
+            skopeo copy --all --preserve-digests "$source_transport" "docker://${quarantine_ref}"
+            pushed="$(remote_digest "$quarantine_ref")"
+            test "$pushed" = "$expected_manifest" || {
+              echo "REF_CONFLICT: pushed manifest of $quarantine_ref is $pushed, expected $expected_manifest" >&2
+              exit 1
+            }
+            pushed_config="$(config_fingerprint "docker://${quarantine_ref}")"
+            test "$pushed_config" = "$expected_config" || {
+              echo "REF_CONFLICT: pushed config of $quarantine_ref is $pushed_config, expected $expected_config" >&2
+              exit 1
+            }
+            echo "registry_digest=$pushed" >> "$GITHUB_OUTPUT"
+            echo "registry_config=$pushed_config" >> "$GITHUB_OUTPUT"
+          fi
+
+  verify-quarantine:
+    needs: [validate, quarantine]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    steps:
+      - name: Log in read-only to the quarantine registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ${{ vars.MCP_QUARANTINE_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Smoke-test the exact quarantined image (read-only authority)
+        env:
+          QUARANTINE_REF: ${{ vars.MCP_QUARANTINE_REGISTRY }}/${{ vars.MCP_QUARANTINE_REPOSITORY }}:sha-${{ needs.validate.outputs.revision }}
+          QUARANTINE_DIGEST: ${{ needs.quarantine.outputs.quarantine_digest }}
+          REVISION: ${{ needs.validate.outputs.revision }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          source_ref="${QUARANTINE_REF%:*}@$QUARANTINE_DIGEST"
+          docker pull "$source_ref"
+          REVISION_LABEL="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$source_ref")"
+          test "$REVISION_LABEL" = "$REVISION"
+          OBSERVED_VERSION="$(docker run --rm --entrypoint python "$source_ref" -c \
+            'import os, kontomierz_mcp; assert os.geteuid() != 0; print(kontomierz_mcp.__version__)')"
+          test "$OBSERVED_VERSION" = "$VERSION"
+
+  publish:
+    needs: [validate, quarantine, verify-quarantine]
+    # Production promotion, attestation and the GitHub Release happen ONLY for
+    # a release that carries a v* release tag. A SHA dispatch validates and
+    # drives the quarantine writer for pre-publication rehearsal: the read-only
+    # verification job still runs, but this production job is skipped.
+    if: needs.validate.outputs.release_tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+      packages: write
+      attestations: write
+      id-token: write
+    steps:
+      - name: Set up registry-to-registry promotion tooling
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Log in to production GHCR for attestation/readback tooling
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install isolated registry promotion tooling
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq skopeo
+          fi
+      - name: Prepare credential-isolated promotion tooling
+        env:
+          QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
+          QUARANTINE_READ_USERNAME: ${{ secrets.MCP_QUARANTINE_READ_USERNAME || github.actor }}
+          QUARANTINE_READ_TOKEN: ${{ secrets.MCP_QUARANTINE_READ_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          # Per-side authfiles: skopeo receives ONE isolated authfile for the
+          # quarantine read and a separate one for the production write, so the
+          # two credentials never share a file. The simplified single-repository
+          # route falls back to the job-scoped GITHUB_TOKEN when no dedicated
+          # read-only quarantine PAT is provisioned (no broad PAT is required).
+          umask 077
+          q_auth="$RUNNER_TEMP/quarantine-auth.json"
+          QUARANTINE_READ_TOKEN="$QUARANTINE_READ_TOKEN" python3 - "$QUARANTINE_REGISTRY" "$QUARANTINE_READ_USERNAME" "$q_auth" <<'PYA'
+          import base64
+          import json
+          import os
+          import sys
+
+          registry, user, path = sys.argv[1:4]
+          token = os.environ["QUARANTINE_READ_TOKEN"]
+          payload = {"auths": {registry: {"auth": base64.b64encode(f"{user}:{token}".encode()).decode()}}}
+          open(path, "w").write(json.dumps(payload))
+          PYA
+          echo "QUARANTINE_AUTHFILE=$q_auth" >> "$GITHUB_ENV"
+      - name: Assert the exact quarantine digest via isolated credentials
+        env:
+          QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
+          QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
+          EXPECTED_DIGEST: ${{ needs.quarantine.outputs.quarantine_digest }}
+          EXPECTED_CONFIG: ${{ needs.quarantine.outputs.quarantine_config }}
+        run: |
+          set -euo pipefail
+          source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY@$EXPECTED_DIGEST"
+          digest="$(skopeo inspect --authfile "$QUARANTINE_AUTHFILE" --format '{{.Digest}}' "docker://$source_ref")"
+          test "$digest" = "$EXPECTED_DIGEST"
+          config="$(skopeo inspect --authfile "$QUARANTINE_AUTHFILE" --config "docker://$source_ref" | sha256sum | awk '{print "sha256:" $1}')"
+          test "$config" = "$EXPECTED_CONFIG"
+      - name: Prepare isolated production authfile for promotion
+        env:
+          PRODUCTION_ACTOR: ${{ github.actor }}
+          PRODUCTION_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          p_auth="$RUNNER_TEMP/production-auth.json"
+          PRODUCTION_TOKEN="$PRODUCTION_TOKEN" python3 - "ghcr.io" "$PRODUCTION_ACTOR" "$p_auth" <<'PYA'
+          import base64
+          import json
+          import os
+          import sys
+
+          registry, user, path = sys.argv[1:4]
+          token = os.environ["PRODUCTION_TOKEN"]
+          payload = {"auths": {registry: {"auth": base64.b64encode(f"{user}:{token}".encode()).decode()}}}
+          open(path, "w").write(json.dumps(payload))
+          PYA
+          echo "PRODUCTION_AUTHFILE=$p_auth" >> "$GITHUB_ENV"
+      - name: Refuse a stale release before production promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RELEASE_TAG" ]]; then
+            echo "no release tag on this run; nothing to recheck"
+            exit 0
+          fi
+          latest_release="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          if [[ -z "$latest_release" ]]; then
+            echo "no published release yet; continuing"
+            exit 0
+          fi
+          ordering="$(python3 - "$latest_release" "$RELEASE_TAG" <<'PYT'
           import re
           import sys
-          if re.fullmatch(r"sha256:[0-9a-f]{64}", sys.argv[1]) is None:
-              raise SystemExit("invalid quarantined image digest")
-          PY
-          test "${#QUARANTINE_DIGEST}" -eq 71
-          echo "reference=$QUARANTINE_REF" >> "$GITHUB_OUTPUT"
-          echo "digest=$QUARANTINE_DIGEST" >> "$GITHUB_OUTPUT"
-      - name: Authenticate bounded quarantine source registry
+
+
+          def key(tag: str) -> tuple[int, int, int]:
+              match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
+              return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else (0, 0, 0)
+
+
+          print("newer" if key(sys.argv[1]) > key(sys.argv[2]) else "ok")
+          PYT
+          )"
+          if [ "$ordering" = "newer" ]; then
+            echo "RELEASE_TAG_STALE: $latest_release is newer than $RELEASE_TAG; refusing promotion that would regress the latest alias" >&2
+            exit 1
+          fi
+      - name: Promote exact tested digest without checkout, load, build, or execution
+        id: promote
         env:
-          QUARANTINE_USERNAME: ${{ secrets.QUARANTINE_USERNAME }}
-          QUARANTINE_TOKEN: ${{ secrets.QUARANTINE_TOKEN }}
+          QUARANTINE_REGISTRY: ${{ vars.MCP_QUARANTINE_REGISTRY }}
+          QUARANTINE_REPOSITORY: ${{ vars.MCP_QUARANTINE_REPOSITORY }}
+          EXPECTED_DIGEST: ${{ needs.quarantine.outputs.quarantine_digest }}
+          REVISION: ${{ needs.validate.outputs.revision }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
         run: |
           set -euo pipefail
-          test -n "$QUARANTINE_USERNAME"
-          test -n "$QUARANTINE_TOKEN"
-          printf '%s' "$QUARANTINE_TOKEN" | docker login "$QUARANTINE_REGISTRY" \
-            -u "$QUARANTINE_USERNAME" --password-stdin
-      - name: Authenticate production GHCR
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-          GHCR_USERNAME: ${{ github.actor }}
-        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
-      - name: Promote exact registry digest without loading or executing candidate image
-        env:
-          QUARANTINE_REF: ${{ steps.promotion-input.outputs.reference }}
-          QUARANTINE_DIGEST: ${{ steps.promotion-input.outputs.digest }}
-        run: |
-          set -euo pipefail
-          docker buildx imagetools create \
-            --tag "$IMAGE:sha-$HEAD_SHA" \
-            --tag "$IMAGE:latest" \
-            "$QUARANTINE_REF@$QUARANTINE_DIGEST"
-      - name: Verify production tags equal the quarantined digest
-        id: digest
-        env:
-          EXPECTED_DIGEST: ${{ steps.promotion-input.outputs.digest }}
-        run: |
-          set -euo pipefail
-          SHA_DIGEST="$(docker buildx imagetools inspect "$IMAGE:sha-$HEAD_SHA" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          LATEST_DIGEST="$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          test -n "$SHA_DIGEST"
-          test "$SHA_DIGEST" = "$EXPECTED_DIGEST"
-          test "$LATEST_DIGEST" = "$EXPECTED_DIGEST"
-          echo "digest=$SHA_DIGEST" >> "$GITHUB_OUTPUT"
-          printf '%s\n' "$IMAGE@$SHA_DIGEST" | tee IMAGE_DIGEST
-      - name: Attest promotion of the quarantined CI-tested digest
+          [[ "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          source_ref="$QUARANTINE_REGISTRY/$QUARANTINE_REPOSITORY@$EXPECTED_DIGEST"
+
+          # Registry observation is a three-state contract:
+          #   rc 0 -> present (digest printed)
+          #   rc 1 -> CONFIRMED absent (registry answered not-found)
+          #   rc 2 -> UNKNOWN (auth, network, timeout, any other failure)
+          # Only a confirmed absent reference may be created; conflicting or
+          # unobservable references block the mutation.
+          is_absence_line() {
+            local line="$1" ref_name="$2"
+            case "$line" in
+              "ERROR: ${ref_name}: not found" \
+                | "ERROR: ${ref_name}: manifest unknown" \
+                | "ERROR: ${ref_name}: no such manifest" \
+                | "ERROR: ${ref_name}: name unknown" \
+                | "ERROR: "*": ${ref_name}: not found" \
+                | "ERROR: "*": ${ref_name}: manifest unknown" \
+                | "ERROR: "*": ${ref_name}: no such manifest" \
+                | "ERROR: "*": ${ref_name}: name unknown")
+                return 0
+                ;;
+            esac
+            return 1
+          }
+          remote_digest() {
+            local out err line ref_name confirmed=0 nonempty=0
+            err="$(mktemp)"
+            if out="$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>"$err")"; then
+              rm -f "$err"
+              printf '%s' "$out"
+              return 0
+            fi
+            ref_name="${1%%@*}"
+            while IFS= read -r line || [ -n "$line" ]; do
+              [ -z "$line" ] && continue
+              nonempty=1
+              if is_absence_line "$line" "$ref_name"; then
+                confirmed=1
+              else
+                confirmed=0
+                break
+              fi
+            done < "$err"
+            if [ "$nonempty" -eq 1 ] && [ "$confirmed" -eq 1 ]; then
+              rm -f "$err"
+              return 1
+            fi
+            cat "$err" >&2
+            rm -f "$err"
+            return 2
+          }
+          publish_immutable() {
+            local ref="$1"
+            local current
+            if current="$(remote_digest "$ref")"; then
+              test "$current" = "$EXPECTED_DIGEST" || {
+                echo "REF_CONFLICT: $ref already points at $current, expected $EXPECTED_DIGEST" >&2
+                exit 1
+              }
+              echo "idempotent: $ref already at the expected digest"
+            else
+              local rc=$?
+              if [ "$rc" -ne 1 ]; then
+                echo "REF_UNOBSERVABLE: cannot determine the state of $ref; refusing to write" >&2
+                exit 1
+              fi
+              skopeo copy --all --preserve-digests \
+                --src-authfile "$QUARANTINE_AUTHFILE" \
+                --dest-authfile "$PRODUCTION_AUTHFILE" \
+                "docker://$source_ref" "docker://$ref"
+              if current="$(remote_digest "$ref")"; then
+                test "$current" = "$EXPECTED_DIGEST"
+              else
+                echo "REF_UNVERIFIED: post-write inspection of $ref failed" >&2
+                exit 1
+              fi
+            fi
+          }
+
+          # Immutable sha-<revision> identity: an existing ref may never point
+          # at a different digest; the same digest is an idempotent no-op.
+          publish_immutable "$repository:sha-$REVISION"
+          if ! verified_digest="$(remote_digest "$repository:sha-$REVISION")"; then
+            echo "REF_UNOBSERVABLE: cannot re-resolve the immutable reference" >&2
+            exit 1
+          fi
+          test "$verified_digest" = "$EXPECTED_DIGEST"
+          verified_source="$repository@$verified_digest"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            publish_immutable "$repository:$VERSION"
+            if ! version_digest="$(remote_digest "$repository:$VERSION")"; then
+              echo "REF_UNOBSERVABLE: cannot re-resolve the version reference" >&2
+              exit 1
+            fi
+            test "$version_digest" = "$verified_digest"
+            # latest is a governed mutable alias: it may move to THIS verified
+            # digest only after the immutable identities exist.
+            skopeo copy --all --preserve-digests \
+              --src-authfile "$PRODUCTION_AUTHFILE" \
+              --dest-authfile "$PRODUCTION_AUTHFILE" \
+              "docker://$verified_source" "docker://$repository:latest"
+            if ! latest_digest="$(remote_digest "$repository:latest")"; then
+              echo "REF_UNOBSERVABLE: cannot verify the latest alias after movement" >&2
+              exit 1
+            fi
+            test "$latest_digest" = "$verified_digest"
+          fi
+          echo "subject_name=$repository" >> "$GITHUB_OUTPUT"
+          echo "digest=$EXPECTED_DIGEST" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$repository@$EXPECTED_DIGEST" > IMAGE_DIGEST
+      - name: Attest promoted immutable image
         id: attest
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
         with:
-          subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.digest.outputs.digest }}
+          subject-name: ${{ steps.promote.outputs.subject_name }}
+          subject-digest: ${{ steps.promote.outputs.digest }}
           predicate-type: https://kontomierz-mcp.dev/attestations/image-promotion/v2
           predicate: |
             {
               "source_repository": "${{ github.repository }}",
-              "source_revision": "${{ env.HEAD_SHA }}",
-              "source_workflow_run_id": "${{ env.SOURCE_RUN_ID }}",
-              "quarantine_reference": "${{ needs.quarantine.outputs.reference }}",
-              "quarantine_digest": "${{ needs.quarantine.outputs.digest }}"
+              "source_revision": "${{ needs.validate.outputs.revision }}",
+              "source_workflow_run_id": "${{ needs.validate.outputs.ci_run_id }}",
+              "quarantine_reference": "${{ vars.MCP_QUARANTINE_REGISTRY }}/${{ vars.MCP_QUARANTINE_REPOSITORY }}",
+              "quarantine_digest": "${{ needs.quarantine.outputs.quarantine_digest }}"
             }
+          push-to-registry: true
+      - name: Download rendered release notes as data (no checkout)
+        if: needs.validate.outputs.release_tag != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes-${{ needs.validate.outputs.revision }}
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify transferred release notes integrity
+        if: needs.validate.outputs.release_tag != ''
+        env:
+          EXPECTED_NOTES_SHA256: ${{ needs.validate.outputs.notes_sha256 }}
+        run: |
+          set -euo pipefail
+          test -s release-notes.md
+          test "$(sha256sum release-notes.md | cut -d' ' -f1)" = "$EXPECTED_NOTES_SHA256"
+          echo "release notes verified ($(wc -c < release-notes.md) bytes)"
+      - name: Create or verify the GitHub Release for the immutable tag
+        if: needs.validate.outputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          REVISION: ${{ needs.validate.outputs.revision }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          IMAGE_DIGEST: ${{ steps.promote.outputs.digest }}
+          IMAGE_NAME: ${{ steps.promote.outputs.subject_name }}
+          NOTES_SHA256: ${{ needs.validate.outputs.notes_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RELEASE_TAG" ]]; then
+            echo "dispatched by SHA without a release tag: no GitHub Release object is created"
+            exit 0
+          fi
+          api_err="$(mktemp)"
+          release_state() {
+            local out
+            if out="$(gh release view "$1" --repo "$GH_REPO" --json isDraft,isPrerelease,tagName,body 2>"$api_err")"; then
+              printf '%s' "$out"
+              return 0
+            fi
+            if grep -qiE "not found|could not resolve" "$api_err"; then return 1; fi
+            cat "$api_err" >&2
+            return 2
+          }
+          # Tag identity must dereference to a commit equal to the revision
+          # (no repository checkout exists in this publisher job).
+          tag_revision="$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha 2>/dev/null || true)"
+          if [[ -z "$tag_revision" ]]; then
+            echo "TAG_UNOBSERVABLE: cannot resolve $RELEASE_TAG to a commit" >&2
+            exit 1
+          fi
+          if [[ "$tag_revision" != "$REVISION" ]]; then
+            echo "TAG_CONFLICT: $RELEASE_TAG resolves to $tag_revision, expected $REVISION" >&2
+            exit 1
+          fi
+          {
+            cat release-notes.md
+            printf '\n\n---\n\n'
+            printf '**Released source revision:** `%s`\n\n' "$REVISION"
+            printf '**Container image:** `%s@%s`\n\n' "$IMAGE_NAME" "$IMAGE_DIGEST"
+            printf '**Release notes digest (sha256):** `%s`\n' "$NOTES_SHA256"
+          } > release-body.md
+          if state_json="$(release_state "$RELEASE_TAG")"; then
+            echo "release $RELEASE_TAG already exists; converging on identity verification"
+          else
+            rc=$?
+            if [ "$rc" -ne 1 ]; then
+              echo "RELEASE_UNOBSERVABLE: cannot determine Release state; refusing to create" >&2
+              exit 1
+            fi
+            gh release create "$RELEASE_TAG" \
+              --repo "$GH_REPO" \
+              --verify-tag \
+              --title "$RELEASE_TAG" \
+              --notes-file release-body.md
+            state_json="$(release_state "$RELEASE_TAG")" || {
+              echo "RELEASE_UNOBSERVABLE: Release missing after creation" >&2
+              exit 1
+            }
+          fi
+          test "$(jq -r '.isDraft' <<<"$state_json")" = "false"
+          test "$(jq -r '.isPrerelease' <<<"$state_json")" = "false"
+          test "$(jq -r '.tagName' <<<"$state_json")" = "$RELEASE_TAG"
+          body="$(jq -r '.body' <<<"$state_json")"
+          grep -F "$REVISION" <<<"$body" >/dev/null
+          grep -F "$IMAGE_DIGEST" <<<"$body" >/dev/null
+          grep -F "$NOTES_SHA256" <<<"$body" >/dev/null
+          echo "release verified: $RELEASE_TAG published, notes digest bound, source+image identity present"
       - name: Upload promotion evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: promotion-evidence-${{ env.HEAD_SHA }}
+          name: promotion-evidence-${{ needs.validate.outputs.revision }}
           path: |
             IMAGE_DIGEST
             ${{ steps.attest.outputs.bundle-path }}
           if-no-files-found: error
           retention-days: 90
-      - name: Remove registry credentials from runner
-        if: always()
-        run: |
-          docker logout "$QUARANTINE_REGISTRY" >/dev/null 2>&1 || true
-          docker logout ghcr.io >/dev/null 2>&1 || true

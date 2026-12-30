@@ -2,7 +2,7 @@
 
 All notable changes to kontomierz-mcp are recorded here.
 
-## 2.1.0 — unreleased
+## 2.1.0 — 2026-12-30
 
 ### Added
 
@@ -49,6 +49,16 @@ All notable changes to kontomierz-mcp are recorded here.
   shape are the observable changes, both documented in the tool contract.
 - `mcp==2.2.0` is the tested SDK lane; the official-client stdio and authenticated Streamable
   HTTP smoke tests run against the exact installed artifact.
+
+### Release tooling
+
+- Publication is now explicit and tag-gated (`v*` tag push or `workflow_dispatch` of a tag or
+  main-reachable SHA) and follows the fleet-proven verified-data quarantine mechanism: the exact
+  CI release bundle is transferred with `skopeo copy --all --preserve-digests` into the isolated
+  `ghcr.io/<owner>/kontomierz-mcp-quarantine` namespace, verified read-only, then promoted
+  registry-to-registry to immutable `sha-<revision>` and `<version>` tags with a governed
+  `latest` alias. Production promotion, attestation and the GitHub Release never execute
+  candidate code or images.
 
 ## 2.0.0 — 2026-08-18
 
