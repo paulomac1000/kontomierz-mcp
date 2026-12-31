@@ -1,4 +1,4 @@
-FROM python:3.12.13-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36 AS verified-artifacts
+FROM python:3.15.3-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS verified-artifacts
 
 ARG EXPECTED_SOURCE_REVISION
 SHELL ["/bin/sh", "-c"]
@@ -8,7 +8,7 @@ RUN test -n "$EXPECTED_SOURCE_REVISION" \
     && read -r ACTUAL_SOURCE_REVISION < /tmp/dist/SOURCE_REVISION \
     && test "$ACTUAL_SOURCE_REVISION" = "$EXPECTED_SOURCE_REVISION"
 
-FROM python:3.12.13-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
+FROM python:3.15.3-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 
 ARG EXPECTED_SOURCE_REVISION
 
